@@ -1,0 +1,24 @@
+# secrets
+.env
+mnemosyne/.env
+
+# local state
+*.db
+*.db-wal
+*.db-shm
+exports/
+*.wav
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# editors / os
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

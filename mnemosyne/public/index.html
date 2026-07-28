@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mnemosyne</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>🧠</text></svg>">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<header class="emotion" id="emotion" data-empty="true">
+  <div class="emotion-face" id="emotion-emoji">😐</div>
+  <div class="emotion-body">
+    <div class="emotion-top">
+      <span class="emotion-name" id="emotion-name">Listening</span>
+      <span class="emotion-pct" id="emotion-pct"></span>
+    </div>
+    <div class="intensity"><div class="intensity-fill" id="emotion-bar"></div></div>
+    <p class="emotion-advice" id="emotion-advice">Waiting for the conversation to start.</p>
+  </div>
+  <div class="header-actions">
+    <span class="conn" id="conn" data-state="connecting">connecting</span>
+    <button class="icon-btn" id="open-settings" type="button" title="Settings">⚙</button>
+  </div>
+</header>
+
+<!-- Train of Thought: hidden until the model calls what_was_i_talking_about,
+     then auto-hides again. -->
+<section class="thoughts" id="thought-panel" hidden>
+  <h2>Train of Thought</h2>
+  <ul class="thought-list" id="thought-list" data-items></ul>
+</section>
+
+<main class="lists">
+  <!-- Both panels are rendered by the same ListPanel module in app.js,
+       configured differently. Only the descriptors differ. -->
+  <section class="panel" data-kind="task">
+    <div class="panel-head">
+      <h2>Tasks <span class="count" data-count>0</span></h2>
+      <div class="panel-actions">
+        <button type="button" data-action="export">Summary</button>
+        <button type="button" data-action="clear" class="danger">Clear</button>
+      </div>
+    </div>
+    <ul class="items" data-items></ul>
+    <p class="empty" data-empty>Nothing captured yet.</p>
+  </section>
+
+  <section class="panel" data-kind="topic">
+    <div class="panel-head">
+      <h2>Topics <span class="count" data-count>0</span></h2>
+      <div class="panel-actions">
+        <button type="button" data-action="export">Summary</button>
+        <button type="button" data-action="clear" class="danger">Clear</button>
+      </div>
+    </div>
+    <ul class="items timeline" data-items></ul>
+    <p class="empty" data-empty>Nothing captured yet.</p>
+  </section>
+</main>
+
+<footer class="footer">
+  <button type="button" id="export-combined">Combined summary</button>
+  <span class="stats" id="stats"></span>
+</footer>
+
+<dialog class="modal" id="confirm">
+  <h3 id="confirm-title">Are you sure?</h3>
+  <p id="confirm-body"></p>
+  <div class="modal-actions">
+    <button type="button" id="confirm-cancel">Cancel</button>
+    <button type="button" id="confirm-ok" class="danger">Confirm</button>
+  </div>
+</dialog>
+
+<dialog class="modal settings" id="settings">
+  <h3>Settings</h3>
+
+  <label class="field">
+    <span>Model</span>
+    <select id="set-model">
+      <option value="gpt-realtime-2.1">gpt-realtime-2.1 (best tool use)</option>
+      <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini (cheaper)</option>
+      <option value="gpt-realtime-2">gpt-realtime-2</option>
+    </select>
+    <small>Changing this restarts the listening session.</small>
+  </label>
+
+  <label class="field">
+    <span>Turn detection</span>
+    <select id="set-vad-type">
+      <option value="server_vad">Server VAD (silence based)</option>
+      <option value="semantic_vad">Semantic VAD (model decides)</option>
+    </select>
+  </label>
+
+  <div id="server-vad-fields">
+    <label class="field">
+      <span>VAD threshold <b id="set-threshold-val">0.50</b></span>
+      <input type="range" id="set-threshold" min="0" max="1" step="0.05">
+      <small>Higher is <em>less</em> sensitive. Raise it in a noisy room.</small>
+    </label>
+
+    <label class="field">
+      <span>Silence before a turn ends <b id="set-silence-val">500 ms</b></span>
+      <input type="range" id="set-silence" min="100" max="2000" step="50">
+      <small>Shorter reacts faster and interrupts more.</small>
+    </label>
+  </div>
+
+  <label class="field" id="semantic-vad-fields" hidden>
+    <span>Eagerness</span>
+    <select id="set-eagerness">
+      <option value="low">Low</option>
+      <option value="auto">Auto</option>
+      <option value="high">High</option>
+    </select>
+  </label>
+
+  <label class="field">
+    <span>Session context <small class="inline">optional</small></span>
+    <textarea id="set-context" rows="3"
+      placeholder="e.g. This is a weekly standup with the platform team. The user is the manager."></textarea>
+    <small>Anything the model cannot know from the audio alone.</small>
+  </label>
+
+  <label class="field">
+    <span>OpenAI API key</span>
+    <input type="password" id="set-api-key" placeholder="leave blank to keep the current key"
+           autocomplete="off">
+    <small id="api-key-state">Stored in .env on this machine. It never reaches the browser.</small>
+  </label>
+
+  <div class="modal-actions">
+    <button type="button" id="settings-cancel">Cancel</button>
+    <button type="button" id="settings-save">Save</button>
+  </div>
+</dialog>
+
+<div class="toast" id="toast" hidden></div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -38,22 +38,9 @@ FRAME_SAMPLES = TARGET_RATE * FRAME_MS // 1000
 # is jittery. 200 ms of slack costs 200 ms of latency and buys robustness.
 MIX_LAG_S = 0.20
 
-# A stream that has delivered nothing for this long is considered gone. Yanking
-# the headphone jack kills the loopback endpoint without raising anything.
-DEVICE_TIMEOUT_S = 2.0
-
 # Callback-to-callback jitter below this is treated as a continuous timeline;
 # above it, we resync to the wall clock. Bounds accumulated drift to this value.
 RESYNC_THRESHOLD_S = 0.030
-
-
-class DeviceLost(RuntimeError):
-    """A capture device stopped delivering audio mid-session.
-
-    Never recovered from silently: reconnecting to whatever device Windows
-    promoted to default would change what is being recorded without the user
-    knowing.
-    """
 
 
 class AudioUnavailable(RuntimeError):
@@ -165,7 +152,6 @@ class TimestampedBuffer:
         self._lock = threading.Lock()
         self._chunks: deque[tuple[float, np.ndarray]] = deque()
         self._next_start: float | None = None
-        self.last_append_at: float = 0.0
         self.gap_frames = 0
         self.resyncs = 0
 
@@ -187,7 +173,6 @@ class TimestampedBuffer:
                 start = self._next_start
             self._next_start = start + samples.size / self.rate
             self._chunks.append((start, samples))
-            self.last_append_at = arrived_at
 
     def read(self, t0: float, t1: float) -> tuple[np.ndarray, bool]:
         """Samples covering [t0, t1). Returns (samples, had_gap)."""
@@ -229,6 +214,17 @@ def _wasapi():
     return pyaudio
 
 
+def _default_device(pa, wasapi: dict, key: str, what: str) -> dict:
+    """Windows' default device of one kind, or a reason a person can act on."""
+    index = wasapi[key]
+    if index < 0:  # PortAudio's paNoDevice: Windows has nothing to offer
+        raise AudioUnavailable(
+            f"Windows has no default {what}. Plug one in, or choose one in Windows "
+            "Sound settings, then press Stop and start Mnemosyne again."
+        )
+    return pa.get_device_info_by_index(index)
+
+
 def discover_devices() -> tuple[DeviceInfo, DeviceInfo]:
     """(loopback of the default output, default input microphone)."""
     pyaudio = _wasapi()
@@ -239,7 +235,8 @@ def discover_devices() -> tuple[DeviceInfo, DeviceInfo]:
         except OSError as exc:
             raise AudioUnavailable("No WASAPI host API. This build is Windows-only.") from exc
 
-        default_out = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
+        default_out = _default_device(
+            pa, wasapi, "defaultOutputDevice", "playback device (speakers or headphones)")
         loopback = None
         for candidate in pa.get_loopback_device_info_generator():
             if default_out["name"] in candidate["name"]:
@@ -250,7 +247,7 @@ def discover_devices() -> tuple[DeviceInfo, DeviceInfo]:
                 f"No loopback endpoint found for default output device {default_out['name']!r}."
             )
 
-        mic = pa.get_device_info_by_index(wasapi["defaultInputDevice"])
+        mic = _default_device(pa, wasapi, "defaultInputDevice", "microphone")
         return (
             DeviceInfo(
                 index=int(loopback["index"]),
@@ -442,15 +439,10 @@ class AudioCapture:
                 if wait > 0:
                     await asyncio.sleep(wait)
 
-                now = time.monotonic()
-                for buf in (self.far, self.near):
-                    if buf.last_append_at and now - buf.last_append_at > DEVICE_TIMEOUT_S:
-                        raise DeviceLost(
-                            f"{buf.name} stopped delivering audio "
-                            f"({now - buf.last_append_at:.1f}s ago). "
-                            "A device was probably unplugged or switched."
-                        )
-
+                # A source that has delivered nothing reads as silence, for as
+                # long as it likes. Quiet is not a fault: loopback hands over
+                # nothing at all while nothing is playing, and a call can sit
+                # idle for minutes. Only the Stop button ends a session.
                 frame = self.mix_window(t0, t1)
                 self._t_next = t1
                 try:

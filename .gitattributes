@@ -1,0 +1,3 @@
+# Batch files must reach Windows with Windows line endings: cmd.exe mis-parses
+# them otherwise. Everything else is left to Git's defaults.
+*.bat text eol=crlf

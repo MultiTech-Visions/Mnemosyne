@@ -22,8 +22,13 @@
   <div class="header-actions">
     <span class="conn" id="conn" data-state="connecting">connecting</span>
     <button class="icon-btn" id="open-settings" type="button" title="Settings">⚙</button>
+    <button class="stop" id="stop" type="button"
+            title="Stop listening, close this page and shut Mnemosyne down">Stop</button>
   </div>
 </header>
+
+<!-- Why Mnemosyne is running but not listening. Stays until it is fixed. -->
+<p class="problem" id="problem" role="alert" hidden></p>
 
 <!-- One toggle per role, drawn by app.js from the list the server sends. A role
      that is off costs nothing: the model is not offered its tools at all. -->
@@ -188,6 +193,13 @@
 </dialog>
 
 <div class="toast" id="toast" hidden></div>
+
+<!-- Shown after Stop when the browser will not let the page close itself. -->
+<div class="stopped" id="stopped" hidden>
+  <h1>Mnemosyne has stopped</h1>
+  <p>Nothing is listening any more, and everything captured is kept.</p>
+  <p>You can close this tab. To start again, double-click <b>Start Mnemosyne</b>.</p>
+</div>
 
 <script type="module" src="/app.js"></script>
 </body>

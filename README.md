@@ -26,26 +26,61 @@ you just want a stenographer.
 ## Requirements
 
 - Windows 10 or 11
-- Python 3.11+
 - An OpenAI API key with Realtime access
 - **Headphones** — see [The headphone assumption](#the-headphone-assumption)
+- Python 3.11+ — if the computer has none, **Start Mnemosyne** installs
+  Python 3.13 with `winget`
+- Git (Git for Windows or GitHub Desktop) — only for **Update Mnemosyne**
 
-## Setup
+## Start, stop, update
+
+No terminal needed. Get this folder onto the computer by cloning the repository
+(GitHub Desktop or Git), then:
+
+| to | do this |
+| --- | --- |
+| **start** | Double-click **`Start Mnemosyne.bat`**. The first run builds a private Python environment in `.venv` and installs what is needed, which takes a few minutes; after that it starts in about a second. The page opens in your browser. |
+| **give it your key** | First time only: the page says it has no OpenAI API key. Open Settings (⚙), paste the key, Save. Listening starts straight away. |
+| **stop** | Press **Stop** in the page. Listening ends, the page closes and the program shuts down. Nothing captured is deleted. |
+| **update** | Press Stop, then double-click **`Update Mnemosyne.bat`**. It pulls the newest version of the branch this folder is on, reinstalls what that version needs, and lists what changed. |
+
+A black window stays open while Mnemosyne runs: that window *is* the program.
+It closes by itself when you press Stop.
+
+**When something goes wrong, the window does not close.** It says what the
+problem was and waits for a key press, so there is always time to read it.
+Problems that leave Mnemosyne running but unable to listen — no API key, no
+microphone, audio capture failing — are shown in a red bar at the top of the
+page for as long as they last.
+
+Good to know:
+
+- Double-clicking Start while Mnemosyne is already running just opens its page.
+- Stop closes the tab itself when the browser allows it. Chrome and Edge allow
+  it for the tab Start opened. Where a browser refuses — or the tab had been
+  used for something else first — you get a "Mnemosyne has stopped" screen and
+  close the tab yourself. Either way the program has shut down.
+- Update refuses to run while Mnemosyne is running, and only works in a folder
+  that was cloned with Git — a downloaded ZIP has nothing to pull from.
+- Your key (`mnemosyne\.env`), your history (`mnemosyne\mnemosyne.db`) and
+  `exports\` are never touched by an update.
+
+Both files are one line each and call `scripts\launch.bat`, which finds Python
+and runs [`mnemosyne/launcher.py`](mnemosyne/launcher.py), where the work is.
+
+### By hand
 
 ```powershell
-git clone <this repo>
-cd Mnemosyne
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-
-copy mnemosyne\.env.example mnemosyne\.env
-notepad mnemosyne\.env          # paste your OPENAI_API_KEY
+python -m mnemosyne.main
 ```
 
-## Check the audio first
+## Check the audio
 
-Nothing downstream matters until the mix sounds right, so this is step one:
+Optional, and it needs a terminal with `.venv` activated. If the listener seems
+to miss one side of the call, this is how to hear what it hears:
 
 ```powershell
 python scripts\record_test.py --seconds 10 --out mix.wav
@@ -64,13 +99,9 @@ speakers or headphones), talk over it yourself, then **listen to `mix.wav`**.
 - Add `--split` to write the two source streams separately when you need to tell
   which one a problem is in.
 
-## Run
+## Flags
 
-```powershell
-python -m mnemosyne.main
-```
-
-The UI opens at <http://127.0.0.1:8420>. Useful flags:
+The UI is served at <http://127.0.0.1:8420>. `python -m mnemosyne.main` takes:
 
 | flag | effect |
 | --- | --- |
@@ -209,7 +240,8 @@ Model, turn detection, and the API key, from the gear icon.
 - **Debrief model** — the text model that writes the debrief. `gpt-6.2-sol` by
   default.
 - **API key** — written to `mnemosyne/.env`, not to the database, so there is one
-  home for it. Takes effect on the next restart.
+  home for it. The first key you save starts the listener at once; replacing a
+  key takes effect the next time Mnemosyne starts.
 
 ---
 
@@ -244,10 +276,12 @@ turns read as "both" and the sales advisor loses its footing.
 - **Turn on Transcript and you pay for transcription** on top of the realtime
   model. It is cheap next to the audio itself, and it is what the debrief runs
   on.
-- **Unplugging a device stops the session.** Mnemosyne detects the dead stream,
-  stops cleanly and says so in the UI. It will not silently reconnect to whatever
-  device Windows promoted to default — that would change what is being recorded
-  without telling you. Restart once the device is back.
+- **Quiet never ends a session.** A side that delivers no audio is treated as
+  silence for as long as it lasts; only Stop ends things. The price: if a device
+  is unplugged mid-call, that side simply goes silent with no warning.
+  Mnemosyne does not switch to whatever device Windows promoted to default —
+  that would change what is being recorded without telling you — so press Stop
+  and start again once the device is back.
 - **Sessions roll over.** The Realtime session cap is 60 minutes; Mnemosyne reads
   `expires_at` and reconnects two minutes before it. Durable state lives in
   SQLite, so nothing is lost across the rollover.
@@ -261,6 +295,7 @@ turns read as "both" and the sales advisor loses its footing.
 
 ```
 mnemosyne/
+  launcher.py    what the double-click files run: set up, start, update
   main.py        asyncio entrypoint: capture, realtime client, local server
   audio.py       device discovery, loopback + mic capture, resample, mix, PCM16
   realtime.py    Realtime WebSocket client: session config, audio append, turns, events
@@ -275,8 +310,11 @@ mnemosyne/
   summary.py     one renderer taking a list of sections
   public/        index.html, styles.css, app.js
   docs/          realtime-notes.md — API findings, dated
-scripts/         record_test.py, list_devices.py
+scripts/         launch.bat (shared by the two double-click files),
+                 record_test.py, list_devices.py
 tests/
+Start Mnemosyne.bat    double-click: set up if needed, then run
+Update Mnemosyne.bat   double-click: pull the newest version, reinstall
 ```
 
 Tasks, topics, thoughts, sales notes and transcript lines are instances of one
@@ -295,11 +333,13 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-258 tests, none of which need Windows, an audio device, or an OpenAI key:
+298 tests, none of which need Windows, an audio device, or an OpenAI key:
 
 - **`test_audio.py`** — the resampler (in-band tone preserved, 18 kHz rejected so
   it cannot alias, no drift across odd chunk sizes, continuous across chunk
-  boundaries), timestamp alignment under jitter, and the mix clip-guard.
+  boundaries), timestamp alignment under jitter, the mix clip-guard, a side
+  that goes quiet for ten seconds without ending the session, and a machine
+  with no microphone or speakers getting a sentence instead of a traceback.
 - **`test_realtime.py`** — the full path against a fake Realtime server: session
   config has the GA shape, audio output is off at the session level, audio goes
   out as base64 appends, a function call lands in SQLite and is answered, the
@@ -317,9 +357,17 @@ python -m pytest
   off-schema answer is an error rather than a partial debrief.
 - **`test_tools.py`** — the no-silent-defaults rule: missing, empty, wrong-typed
   and out-of-enum fields are all rejected rather than defaulted.
+- **`test_launcher.py`** — the double-click path: requirements are installed
+  into `.venv` once and again only when they change, a second start opens the
+  page instead of a second copy, an update pulls with real Git and refuses
+  while Mnemosyne is running, and every failure comes back as a non-zero exit
+  code with a sentence explaining it.
+- **`test_main.py`** — problems that leave Mnemosyne running but deaf are held
+  in its status until fixed, an API error is not repainted as "connected", and
+  saving the first API key starts the listener.
 - **`test_store.py`**, **`test_enrich.py`**, **`test_server.py`**,
   **`test_summary.py`** — persistence across restarts, ported logic, the local
-  bridge, and HTML escaping of model-supplied text.
+  bridge (Stop included), and HTML escaping of model-supplied text.
 
 The audio *capture* path is Windows-only and is verified by ear with
 `scripts/record_test.py`; everything downstream of the mix is covered above.

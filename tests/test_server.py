@@ -294,6 +294,45 @@ class TestDebrief:
         assert len(calls) == 2
 
 
+class TestStop:
+    @pytest.fixture
+    async def stoppable(self, store, tmp_path):
+        stops: list[str] = []
+        server = UIServer(
+            store, export_dir=tmp_path / "exports", env_path=tmp_path / ".env",
+            on_stop=lambda: stops.append("stop"),
+        )
+        client = TestClient(TestServer(server.app))
+        await client.start_server()
+        try:
+            yield client, stops
+        finally:
+            await client.close()
+
+    async def test_stop_tells_every_open_page_then_ends_the_process(self, stoppable):
+        client, stops = stoppable
+        presser, _ = await _open_ws(client)
+        bystander, _ = await _open_ws(client)
+        await presser.send_json({"type": "stop"})
+        assert (await presser.receive_json(timeout=5)) == {"type": "stopped"}
+        assert (await bystander.receive_json(timeout=5)) == {"type": "stopped"}
+        assert stops == ["stop"]
+
+    async def test_a_server_that_cannot_stop_says_so(self, ui):
+        _, client, _, _ = ui
+        ws, _ = await _open_ws(client)
+        await ws.send_json({"type": "stop"})
+        message = await ws.receive_json(timeout=5)
+        assert message["type"] == "error" and "without a way to stop" in message["message"]
+
+    async def test_the_launcher_can_ask_who_is_on_the_port(self, ui):
+        _, client, _, _ = ui
+        response = await client.get("/api/health")
+        assert response.status == 200
+        payload = await response.json()
+        assert payload["app"] == "mnemosyne" and payload["version"]
+
+
 class TestNewSession:
     async def test_it_wipes_the_call_and_resets_the_listener(self, ui, store):
         server, client, changed, _ = ui

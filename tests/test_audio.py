@@ -7,10 +7,14 @@ clip-guard are pure numpy and are tested here.
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 import numpy as np
 import pytest
 
-from mnemosyne.audio import TARGET_RATE, AudioCapture, Resampler, TimestampedBuffer
+from mnemosyne import audio
+from mnemosyne.audio import TARGET_RATE, AudioCapture, AudioUnavailable, Resampler, TimestampedBuffer
 
 
 def _tone(freq: float, seconds: float, rate: int) -> np.ndarray:
@@ -143,6 +147,74 @@ class TestMix:
         cap.near.append(np.full(n, 0.5, dtype=np.float32), 0.02, 0.02)
         pcm = np.frombuffer(cap.mix_window(0.0, 0.02).pcm, dtype="<i2")
         assert np.allclose(pcm, int(0.5 * 32767), atol=2)
+
+
+class TestQuiet:
+    async def test_a_side_that_goes_quiet_does_not_end_the_session(self):
+        """Loopback delivers nothing at all while nothing plays. That is a
+        pause in the call, not a lost device: frames keep coming, as silence."""
+        errors: list[Exception] = []
+        cap = AudioCapture(asyncio.get_running_loop(), on_error=errors.append)
+        ten_seconds_ago = time.monotonic() - 10.0
+        n = TARGET_RATE // 50
+        cap.far.append(np.full(n, 0.3, dtype=np.float32), ten_seconds_ago, 0.02)
+        cap.near.append(np.full(n, 0.3, dtype=np.float32), ten_seconds_ago, 0.02)
+
+        cap._running = True
+        mixer = asyncio.create_task(cap._mix_loop())
+        try:
+            async with asyncio.timeout(3):
+                frames = [await cap.frames.get() for _ in range(5)]
+            await asyncio.sleep(0)  # let a pending error callback land, were there one
+        finally:
+            mixer.cancel()
+
+        assert errors == []
+        assert not mixer.done() or mixer.cancelled()
+        assert all(frame.far_level == 0.0 and frame.near_level == 0.0 for frame in frames)
+        assert all(not any(frame.pcm) for frame in frames), "quiet must reach the model as silence"
+
+
+class TestMissingDevices:
+    """A machine with no microphone or no speakers gets a sentence, not a traceback."""
+
+    def _windows(self, monkeypatch, *, output: int, microphone: int):
+        class FakePortAudio:
+            def get_host_api_info_by_type(self, kind):
+                return {"index": 0, "defaultOutputDevice": output, "defaultInputDevice": microphone}
+
+            def get_device_info_by_index(self, index):
+                return {"index": index, "name": "Speakers", "defaultSampleRate": 48000.0,
+                        "maxInputChannels": 2}
+
+            def get_loopback_device_info_generator(self):
+                yield {"index": 9, "name": "Speakers [Loopback]", "defaultSampleRate": 48000.0,
+                       "maxInputChannels": 2}
+
+            def terminate(self):
+                pass
+
+        class FakeModule:
+            paWASAPI = 13
+            PyAudio = FakePortAudio
+
+        monkeypatch.setattr(audio, "_wasapi", lambda: FakeModule)
+
+    def test_no_microphone_is_said_in_words(self, monkeypatch):
+        self._windows(monkeypatch, output=3, microphone=-1)
+        with pytest.raises(AudioUnavailable, match="no default microphone"):
+            audio.discover_devices()
+
+    def test_no_speakers_is_said_in_words(self, monkeypatch):
+        self._windows(monkeypatch, output=-1, microphone=1)
+        with pytest.raises(AudioUnavailable, match="no default playback device"):
+            audio.discover_devices()
+
+    def test_both_present_are_found(self, monkeypatch):
+        self._windows(monkeypatch, output=3, microphone=1)
+        far, near = audio.discover_devices()
+        assert (far.index, far.is_loopback) == (9, True)
+        assert (near.index, near.is_loopback) == (1, False)
 
 
 if __name__ == "__main__":

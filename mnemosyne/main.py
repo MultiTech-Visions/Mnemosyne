@@ -1,5 +1,8 @@
 """Entrypoint: starts capture, the realtime client and the local server.
 
+Normally started by double-clicking "Start Mnemosyne.bat" (see launcher.py),
+and ended with the Stop button in the page. By hand:
+
     python -m mnemosyne.main              # serve the UI, open it in a browser
     python -m mnemosyne.main --window     # native window shell (pywebview)
     python -m mnemosyne.main --no-audio   # UI only, no capture (useful off-Windows)
@@ -22,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from . import tools as tools_module
-from .audio import AudioCapture, AudioUnavailable, DeviceLost
+from .audio import AudioCapture, AudioUnavailable
 from .realtime import RealtimeClient, SessionSettings
 from .server import DEFAULT_HOST, DEFAULT_PORT, UIServer
 from .store import Store
@@ -34,6 +37,13 @@ PACKAGE_DIR = Path(__file__).parent
 ENV_PATH = PACKAGE_DIR / ".env"
 DB_PATH = PACKAGE_DIR / "mnemosyne.db"
 EXPORT_DIR = PACKAGE_DIR.parent / "exports"
+
+# Shown in the page for as long as Mnemosyne is running but cannot listen.
+NO_KEY = (
+    "Not listening yet: there is no OpenAI API key. "
+    "Open Settings (the gear, top right), paste your key and save."
+)
+RESTART_HINT = "Press Stop, then start Mnemosyne again."
 
 
 def load_env(path: Path) -> None:
@@ -67,16 +77,31 @@ class Mnemosyne:
         self.client: RealtimeClient | None = None
         self._pump: asyncio.Task | None = None
         self._stopping = asyncio.Event()
+        # Why it is running but not listening, in words for the page. None
+        # while all is well. The page shows it until it is cleared.
+        self.problem: str | None = None
 
     # -- status ----------------------------------------------------------
 
-    def status(self) -> dict[str, Any]:
+    def status(self, event: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Counters and connection state for the page.
+
+        `event` is something the realtime client has just reported. Its state
+        wins over the steady one, so an error is not repainted as "connected".
+        A standing problem wins over both: nothing else matters until it is
+        fixed.
+        """
         status: dict[str, Any] = {"audio": bool(self.capture)}
         if self.client is not None:
             status.update(self.client.stats())
             status["state"] = "connected" if self.client.connected else "connecting"
         if self.capture is not None:
             status["audio_stats"] = self.capture.stats()
+        if event is not None:
+            status.update(event)
+        if self.problem is not None:
+            status["state"] = "fatal"
+            status["detail"] = self.problem
         return status
 
     async def broadcast(self, message: dict[str, Any]) -> None:
@@ -84,7 +109,7 @@ class Mnemosyne:
             await self.server.broadcast(message)
 
     async def on_status(self, payload: dict[str, Any]) -> None:
-        await self.broadcast({"type": "status", **payload, **self.status()})
+        await self.broadcast({"type": "status", **self.status(payload)})
 
     # -- tool calls ------------------------------------------------------
 
@@ -116,25 +141,74 @@ class Mnemosyne:
     # -- settings --------------------------------------------------------
 
     async def on_settings_changed(self, settings: dict[str, Any]) -> None:
-        if self.client is not None:
+        if self.client is None:
+            # Not listening yet. Saving settings is how a missing key arrives,
+            # so this is the moment to try again.
+            self.start_listening(settings)
+            await self.broadcast({"type": "status", **self.status()})
+        else:
             await self.client.apply_settings(SessionSettings.from_settings(settings))
         if self.capture is not None:
-            self.capture.far_gain = float(settings.get("far_gain", 1.0))
-            self.capture.near_gain = float(settings.get("near_gain", 1.0))
+            self.capture.far_gain = float(settings["far_gain"])
+            self.capture.near_gain = float(settings["near_gain"])
 
     # -- audio -----------------------------------------------------------
 
+    def start_listening(self, settings: dict[str, Any]) -> None:
+        """Open capture and the realtime session, or record why that cannot happen.
+
+        Called at startup and again whenever settings are saved while nothing
+        is listening, so pasting the API key into Settings is enough to begin.
+        """
+        if self.args.no_audio:
+            return
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            self.problem = NO_KEY
+            log.warning("%s (Or put it in %s.)", NO_KEY, ENV_PATH)
+            return
+        try:
+            capture = AudioCapture(
+                asyncio.get_running_loop(),
+                far_gain=float(settings["far_gain"]),
+                near_gain=float(settings["near_gain"]),
+                on_error=self.on_audio_error,
+            )
+            capture.start()
+        except AudioUnavailable as exc:
+            self.problem = f"Not listening: {exc}"
+            log.error("%s", self.problem)
+            return
+
+        self.problem = None
+        self.capture = capture
+        self.client = RealtimeClient(
+            api_key,
+            SessionSettings.from_settings(settings),
+            on_tool_call=self.on_tool_call,
+            on_status=self.on_status,
+            on_transcript=self.on_transcript,
+            safety_identifier=safety_identifier(),
+        )
+        self.client.start()
+        self._pump = asyncio.create_task(self._pump_audio(), name="audio-pump")
+        self._pump.add_done_callback(self._on_pump_done)
+
     def on_audio_error(self, exc: Exception) -> None:
-        """A device died. Stop cleanly and say so — never silently re-pick."""
+        """Capture broke. Stop it cleanly and say so — never silently re-pick a device."""
         log.error("audio capture stopped: %s", exc)
         if self.capture is not None:
             self.capture.stop()
-        detail = str(exc) if isinstance(exc, DeviceLost) else f"Audio capture failed: {exc}"
-        asyncio.create_task(self.broadcast({
-            "type": "status",
-            "state": "fatal",
-            "detail": f"{detail} Restart Mnemosyne once the device is back.",
-        }))
+        self.problem = f"Listening stopped: audio capture failed ({exc}). {RESTART_HINT}"
+        asyncio.create_task(self.broadcast({"type": "status", **self.status()}))
+
+    def _on_pump_done(self, task: asyncio.Task) -> None:
+        """The pump only ends by being cancelled. Anything else is a fault to show."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self.on_audio_error(exc)
 
     async def _pump_audio(self) -> None:
         assert self.capture is not None and self.client is not None
@@ -157,46 +231,19 @@ class Mnemosyne:
             port=self.args.port,
             on_settings_changed=self.on_settings_changed,
             on_session_reset=self.on_session_reset,
+            on_stop=self.request_stop,
             status_provider=self.status,
         )
         url = await self.server.start()
-
-        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-        if not api_key:
-            log.warning(
-                "OPENAI_API_KEY is not set. The UI is up at %s — add a key in "
-                "Settings, or put it in %s, then restart.", url, ENV_PATH,
-            )
-        elif not self.args.no_audio:
-            try:
-                self.capture = AudioCapture(
-                    asyncio.get_running_loop(),
-                    far_gain=float(settings.get("far_gain", 1.0)),
-                    near_gain=float(settings.get("near_gain", 1.0)),
-                    on_error=self.on_audio_error,
-                )
-                self.capture.start()
-            except AudioUnavailable as exc:
-                self.capture = None
-                log.error("%s", exc)
-                log.error("Running UI only. Mnemosyne needs Windows WASAPI to listen.")
-
-            if self.capture is not None:
-                self.client = RealtimeClient(
-                    api_key,
-                    SessionSettings.from_settings(settings),
-                    on_tool_call=self.on_tool_call,
-                    on_status=self.on_status,
-                    on_transcript=self.on_transcript,
-                    safety_identifier=safety_identifier(),
-                )
-                self.client.start()
-                self._pump = asyncio.create_task(self._pump_audio(), name="audio-pump")
+        self.start_listening(settings)
 
         if self.args.open_browser:
             webbrowser.open(url)
 
-        print(f"\n  Mnemosyne is listening.  {url}\n  Ctrl-C to stop.\n")
+        print(
+            f"\n  Mnemosyne is running.  {url}\n"
+            "  To end it, press Stop in the page. Leave this window open until then.\n"
+        )
         await self._stopping.wait()
         return 0
 
@@ -205,7 +252,7 @@ class Mnemosyne:
 
     async def shutdown(self) -> None:
         self._stopping.set()
-        if self._pump is not None:
+        if self._pump is not None and not self._pump.done():
             self._pump.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._pump

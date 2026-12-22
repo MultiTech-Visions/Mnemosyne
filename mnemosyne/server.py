@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable
 
 from aiohttp import WSMsgType, web
 
+from . import DEFAULT_HOST, DEFAULT_PORT, __version__
 from . import debrief as debrief_module
 from . import roles as roles_module
 from . import summary as summary_module
@@ -28,8 +29,6 @@ from .store import KINDS, Store
 log = logging.getLogger(__name__)
 
 PUBLIC_DIR = Path(__file__).parent / "public"
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8420
 
 
 class UIServer:
@@ -43,6 +42,7 @@ class UIServer:
         port: int = DEFAULT_PORT,
         on_settings_changed: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_session_reset: Callable[[], Awaitable[None]] | None = None,
+        on_stop: Callable[[], None] | None = None,
         status_provider: Callable[[], dict[str, Any]] | None = None,
     ):
         self.store = store
@@ -52,6 +52,7 @@ class UIServer:
         self.port = port
         self._on_settings_changed = on_settings_changed
         self._on_session_reset = on_session_reset
+        self._on_stop = on_stop
         self._status_provider = status_provider
         self._debrief_task: asyncio.Task | None = None
 
@@ -60,6 +61,7 @@ class UIServer:
         self.app = web.Application()
         self.app.router.add_get("/ws", self._ws_handler)
         self.app.router.add_get("/api/state", self._state_handler)
+        self.app.router.add_get("/api/health", self._health_handler)
         self.app.router.add_get("/", self._index_handler)
         self.app.router.add_static("/", PUBLIC_DIR, show_index=False)
 
@@ -115,6 +117,10 @@ class UIServer:
 
     async def _state_handler(self, request: web.Request) -> web.Response:
         return web.json_response(await self._snapshot())
+
+    async def _health_handler(self, request: web.Request) -> web.Response:
+        """Who is on this port. The launcher asks before starting a second copy."""
+        return web.json_response({"app": "mnemosyne", "version": __version__})
 
     async def _ws_handler(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=30)
@@ -252,6 +258,18 @@ class UIServer:
             await self._on_session_reset()
         await self.broadcast({"type": "session_reset", "removed": removed})
 
+    async def _cmd_stop(self, ws, command: dict[str, Any]) -> None:
+        """The Stop button: every open page is told, then the process ends.
+
+        The pages hear first so they can close themselves instead of sitting
+        there trying to reconnect to a server that is gone on purpose.
+        """
+        if self._on_stop is None:
+            raise RuntimeError("this server was started without a way to stop it")
+        log.info("stop requested from the page")
+        await self.broadcast({"type": "stopped"})
+        self._on_stop()
+
     async def _cmd_update_settings(self, ws, command: dict[str, Any]) -> None:
         values = command.get("settings")
         if not isinstance(values, dict):
@@ -305,6 +323,7 @@ class UIServer:
         "export": _cmd_export,
         "debrief": _cmd_debrief,
         "new_session": _cmd_new_session,
+        "stop": _cmd_stop,
         "update_settings": _cmd_update_settings,
         "restart_session": _cmd_restart_session,
         "ping": _cmd_ping,

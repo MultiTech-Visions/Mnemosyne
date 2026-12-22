@@ -162,6 +162,7 @@ class Bridge {
     });
 
     this.socket.addEventListener('close', () => {
+      if (stopped) return; // ended on purpose: there is nothing to reconnect to
       setConnection('reconnecting');
       const delay = Math.min(1000 * 2 ** this.attempt++, 15000);
       setTimeout(() => this.connect(), delay);
@@ -179,6 +180,8 @@ class Bridge {
     return true;
   }
 }
+
+let stopped = false; // Stop was pressed and the server said goodbye
 
 const bridge = new Bridge(socketUrl);
 
@@ -483,12 +486,33 @@ const statsNode = document.getElementById('stats');
 
 function setConnection(state, detail) {
   connNode.dataset.state = state;
-  connNode.textContent = state;
+  // "fatal" is the wire name for running-but-deaf; say that in plain words.
+  connNode.textContent = state === 'fatal' ? 'not listening' : state;
   connNode.title = detail || '';
 }
 
+const problemNode = document.getElementById('problem');
+
+/**
+ * Connection state, counters and the standing-problem banner, from one status
+ * object — the one in the first message and every one after it.
+ *
+ * "fatal" means running but not listening. That gets a banner that stays put,
+ * not a toast that is gone before anyone has read it.
+ */
+function applyStatus(status) {
+  if (status.state) setConnection(status.state, status.detail);
+  renderStats(status);
+  const fatal = status.state === 'fatal';
+  problemNode.textContent = fatal ? requireField(status, 'detail', 'fatal status') : '';
+  problemNode.hidden = !fatal;
+  if ((status.state === 'error' || status.state === 'warning') && status.detail) {
+    // An API error is never left as a tooltip on a small pill.
+    toast(status.detail, 'error');
+  }
+}
+
 function renderStats(status) {
-  if (!status) return;
   const bits = [];
   if (status.model) bits.push(status.model);
   if (status.turns_heard !== undefined) bits.push(`${status.turns_heard} turns heard`);
@@ -692,6 +716,38 @@ document.getElementById('new-session').addEventListener('click', async () => {
   if (ok) bridge.send({ type: 'new_session' });
 });
 
+/* --------------------------------------------------------------------- stop */
+
+const stoppedNode = document.getElementById('stopped');
+let pingTimer = null;
+
+document.getElementById('stop').addEventListener('click', async () => {
+  const ok = await confirmAction({
+    title: 'Stop Mnemosyne?',
+    body: `Listening ends, this page closes and the program shuts down. Everything captured so far is kept.${
+      debriefButton.disabled ? ' The debrief being written right now will be lost.' : ''}`,
+    okLabel: 'Stop',
+  });
+  if (ok) bridge.send({ type: 'stop' });
+});
+
+/**
+ * The server has said it is shutting down. Close the page; where the browser
+ * refuses, leave a screen that says so instead of a dead page that keeps
+ * trying to reconnect.
+ */
+function showStopped() {
+  stopped = true;
+  clearInterval(pingTimer);
+  // Open dialogs sit above everything, the stopped screen included.
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+  stoppedNode.hidden = false;
+  document.title = 'Mnemosyne — stopped';
+  // A page may close its own tab only when the tab has shown nothing else,
+  // which is how Start opens it. In any other tab this does nothing.
+  window.close();
+}
+
 /* --------------------------------------------------------- message handlers */
 
 bridge
@@ -702,7 +758,7 @@ bridge
     renderSettings(requireField(message, 'settings', 'hydrate'), message.api_key_set);
     for (const kind of Object.keys(panels)) panels[kind].setItems(requireField(items, kind, 'hydrate.items'));
     if (message.emotion === null) resetEmotion(); else renderEmotion(message.emotion);
-    renderStats(message.status);
+    applyStatus(requireField(message, 'status', 'hydrate'));
     sendEmailEnabled = Boolean(message.smtp_configured);
     setDebriefBusy(requireField(message, 'debrief_running', 'hydrate'));
     // The panel starts hidden; hydration should not pop it open on load.
@@ -731,16 +787,8 @@ bridge
       : 'Settings saved.');
   })
   .on('waiting', () => { /* the model explicitly chose to do nothing */ })
-  .on('status', (message) => {
-    if (message.state) setConnection(message.state, message.detail);
-    renderStats(message);
-    if (message.state === 'fatal') {
-      toast(message.detail || 'The listening session stopped.', 'error');
-    } else if ((message.state === 'error' || message.state === 'warning') && message.detail) {
-      // An API error is never left as a tooltip on a small pill.
-      toast(message.detail, 'error');
-    }
-  })
+  .on('status', applyStatus)
+  .on('stopped', showStopped)
   .on('debrief_started', () => setDebriefBusy(true))
   .on('debrief_ready', (message) => {
     setDebriefBusy(false);
@@ -763,4 +811,4 @@ bridge
   .on('error', (message) => toast(message.message, 'error'));
 
 bridge.connect();
-setInterval(() => bridge.send({ type: 'ping' }), 5000);
+pingTimer = setInterval(() => bridge.send({ type: 'ping' }), 5000);

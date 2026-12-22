@@ -40,6 +40,8 @@ button.danger { color: var(--danger); border-color: #3a2529; }
 button.danger:hover { background: #2a1c20; }
 button.primary { color: #0f1115; background: var(--accent); border-color: var(--accent); font-weight: 600; }
 button.primary:hover { background: #8dbbff; }
+button.stop { color: #fff; background: #b3393f; border-color: #b3393f; font-weight: 600; }
+button.stop:hover { background: #cc4249; }
 button:disabled { opacity: .55; cursor: progress; }
 
 /* ---- emotion header ---- */
@@ -99,6 +101,37 @@ button:disabled { opacity: .55; cursor: progress; }
 .conn[data-state="connected"] { color: var(--low); border-color: #24402f; }
 .conn[data-state="error"], .conn[data-state="reconnecting"] { color: var(--medium); border-color: #40381f; }
 .conn[data-state="fatal"] { color: var(--danger); border-color: #40262a; }
+
+/* ---- running but not listening ---- */
+
+.problem {
+  margin: 0;
+  padding: 10px 20px;
+  background: #2a1c20;
+  border-bottom: 1px solid #40262a;
+  color: #ffb3b3;
+  font-size: 14px;
+}
+.problem[hidden] { display: none; }
+
+/* ---- after Stop ---- */
+
+.stopped {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  background: var(--bg);
+}
+.stopped[hidden] { display: none; }
+.stopped h1 { margin: 0 0 8px; font-size: 22px; }
+.stopped p { margin: 0; color: var(--muted); }
 
 /* ---- role toggles ---- */
 

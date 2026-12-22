@@ -1,8 +1,11 @@
 # OpenAI Realtime API — findings
 
-**Date checked: 2026-07-28.** Everything below was verified against the live docs on
-that date. The GA interface changed shape from the preview-era API the old Apps
-Script build targeted; re-check before assuming any of this still holds.
+**Date checked: 2026-07-28** for §1–§8, **2026-12-22** for §9–§11. Everything
+below was read from the live docs on those dates. Nothing in §9–§11 has been run
+against the live API from this repo — the tests use a fake server — so where a
+point is an inference rather than a documented statement, it says so. The GA
+interface changed shape from the preview-era API the old Apps Script build
+targeted; re-check before assuming any of this still holds.
 
 ## 1. Model identifier
 
@@ -62,9 +65,10 @@ opens. The GA shape nests audio config; the preview-era flat
           "threshold": 0.5,
           "prefix_padding_ms": 300,
           "silence_duration_ms": 500,
-          "create_response": true,
+          "create_response": false,
           "interrupt_response": false
-        }
+        },
+        "transcription": { "model": "gpt-transcribe" }
       }
     },
     "tools": [ { "type": "function", "name": "...", "description": "...", "parameters": {} } ],
@@ -207,6 +211,117 @@ The two pieces of guidance that most changed behavior here:
 The guide's suggested clarification behaviors ("Sorry, could you repeat that?")
 are dropped — we cannot speak.
 
+## 9. Speaker labels and manual responses
+
+**The Realtime API takes mono and has no diarization.** The conversations guide
+says, for PCM, "send 24 kHz mono audio"; nothing in the docs mentions stereo
+input or speaker labels in realtime sessions. So attribution has to come from
+us, and it can: loopback and microphone are separate streams until `audio.py`
+mixes them. `speakers.py` measures which was carrying speech.
+
+To get a label in front of the model *before* it responds, the session runs
+with `create_response: false` and we drive the response ourselves:
+
+1. `input_audio_buffer.speech_started` — `item_id`, `audio_start_ms`:
+   "Milliseconds from the start of all audio written to the buffer during the
+   session when speech was first detected", including `prefix_padding_ms`.
+2. `input_audio_buffer.speech_stopped` — `item_id`, `audio_end_ms`. We keep the
+   same clock (milliseconds of audio we have appended on this socket), look up
+   the window and label it.
+3. `input_audio_buffer.committed` — `item_id`. We send a
+   `conversation.item.create` with a `system` message whose text is
+   `[speaker: USER]`, `[speaker: OTHER PARTY]` or `[speaker: BOTH]`, then
+   `response.create`.
+
+What is documented and what is inferred:
+
+- Documented: "If both `create_response` and `interrupt_response` are set to
+  `false`, the model will never respond automatically but VAD events will still
+  be emitted."
+- Documented: `response.create` is how a client asks for a response.
+- **Inferred:** that the server still *commits* the turn on its own with
+  `create_response: false`. The reference says server VAD "commits
+  automatically" and that committing "will not create a response", which
+  together imply it, but no sentence states the combination. If turns stop
+  arriving after this change, this is the first thing to check: the log will
+  show `speech_stopped` events with no `committed` after them.
+- `system` role message items with `input_text` content are listed in the
+  client-events reference.
+
+Only one response can run at a time; asking for a second is the error code
+`conversation_already_has_active_response`. `realtime.py` tracks
+`response.created` / `response.done`, holds a turn that ends mid-response, and
+asks once more when the response finishes — one response then covers every turn
+that was held.
+
+`session.update` may change "any field except for `voice` and `model`" at any
+time, which is what lets a role be toggled mid-call: `tools` and `instructions`
+are simply resent.
+
+## 10. Input transcription
+
+Config lives at `session.audio.input.transcription`; `null` switches it off.
+
+```json
+"transcription": { "model": "gpt-transcribe" }
+```
+
+Current model ids: `gpt-transcribe`, `gpt-live-transcribe`,
+`gpt-realtime-whisper`. The VAD guide says `gpt-live-transcribe` and
+`gpt-realtime-whisper` require turn detection to be omitted or null, which rules
+them out here, so the default is **`gpt-transcribe`**. The docs do not say in so
+many words that `gpt-transcribe` works alongside `server_vad` — it is the one
+left. The older Whisper-1 and GPT-4o transcription models are scheduled to shut
+down on 2027-02-26. It is the `transcription_model` setting if it needs changing.
+
+Events, matched to a turn by `item_id`:
+
+- `conversation.item.input_audio_transcription.completed` — `item_id`,
+  `content_index`, `transcript`.
+- `conversation.item.input_audio_transcription.failed` — `item_id`, `error`.
+
+"Ordering between completion events from different speech turns isn't
+guaranteed." Transcript lines are therefore stored with the time the turn
+*started*, not the time its text arrived, and read back in spoken order.
+
+If the session errors on connect after turning Transcript on, switch the role
+off: that sends `"transcription": null` and takes it out of the picture.
+
+## 11. The debrief: Responses API with Structured Outputs
+
+One non-streaming `POST https://api.openai.com/v1/responses`:
+
+```json
+{
+  "model": "gpt-6.2-sol",
+  "input": [
+    { "role": "system", "content": "..." },
+    { "role": "user", "content": "..." }
+  ],
+  "text": {
+    "format": { "type": "json_schema", "name": "conversation_debrief",
+                "strict": true, "schema": { } }
+  },
+  "max_output_tokens": 16000
+}
+```
+
+- Strict mode: every property of every object is in `required`, and every
+  object has `additionalProperties: false`. An optional field is a required
+  field whose type allows null: `"type": ["string", "null"]`.
+- The answer is in `output[]` → the item with `type: "message"` → `content[]` →
+  the part with `type: "output_text"` → `text`. There is no top-level
+  `output_text` in the raw JSON; that is an SDK convenience.
+- A refusal is a content part of `type: "refusal"`. A truncated answer is
+  `status: "incomplete"` with `incomplete_details.reason`. `debrief.py` raises
+  on both rather than rendering what it got.
+- The system prompt goes in `input` as a `system` item; that is the form every
+  example in the Structured Outputs guide uses.
+
+Text models listed on the models page: `gpt-6.3-astra` (flagship),
+`gpt-6.2-sol` (balanced, the default here), `gpt-6.1-terra` (fast),
+`gpt-6-luna` (most efficient). All four are offered in Settings.
+
 ## Sources
 
 - https://developers.openai.com/api/docs/guides/realtime
@@ -215,3 +330,8 @@ are dropped — we cannot speak.
 - https://developers.openai.com/api/docs/guides/realtime-vad
 - https://developers.openai.com/api/docs/guides/realtime-models-prompting
 - https://developers.openai.com/api/reference/resources/realtime/client-events
+- https://developers.openai.com/api/reference/resources/realtime/server-events
+- https://developers.openai.com/api/docs/guides/realtime-transcription
+- https://developers.openai.com/api/docs/guides/structured-outputs
+- https://developers.openai.com/api/docs/models
+- https://developers.openai.com/api/reference/resources/responses/methods/create

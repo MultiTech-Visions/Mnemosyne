@@ -89,13 +89,29 @@ class Mnemosyne:
     # -- tool calls ------------------------------------------------------
 
     async def on_tool_call(self, name: str, payload: dict[str, Any], call_id: str) -> dict[str, Any]:
+        if self.client is None:
+            raise RuntimeError("a tool call arrived with no realtime client running")
         ctx = ToolContext(
             store=self.store,
             broadcast=self.broadcast,
-            session_id=self.client.session_id if self.client else None,
+            session_id=self.client.session_id,
+            roles=self.client.settings.roles,
         )
         log.info("tool %s %s", name, payload if name != "continue_waiting" else "")
         return await tools_module.dispatch(name, payload, ctx)
+
+    async def on_transcript(self, text: str, speaker: str | None, spoken_at: float) -> None:
+        """One transcribed turn. Kept for the debrief; the page does not show it."""
+        await self.store.add_item(
+            "utterance", text=text, detail=None, severity=None, emoji=None,
+            session_id=self.client.session_id if self.client else None,
+            data={"speaker": speaker}, created_at=spoken_at,
+        )
+
+    async def on_session_reset(self) -> None:
+        """New conversation: the model must forget the last one too."""
+        if self.client is not None:
+            self.client.request_restart()
 
     # -- settings --------------------------------------------------------
 
@@ -124,7 +140,7 @@ class Mnemosyne:
         assert self.capture is not None and self.client is not None
         while not self._stopping.is_set():
             frame = await self.capture.frames.get()
-            await self.client.send_audio(frame)
+            await self.client.send_audio(frame.pcm, (frame.far_level, frame.near_level))
 
     # -- lifecycle -------------------------------------------------------
 
@@ -140,6 +156,7 @@ class Mnemosyne:
             host=self.args.host,
             port=self.args.port,
             on_settings_changed=self.on_settings_changed,
+            on_session_reset=self.on_session_reset,
             status_provider=self.status,
         )
         url = await self.server.start()
@@ -170,6 +187,7 @@ class Mnemosyne:
                     SessionSettings.from_settings(settings),
                     on_tool_call=self.on_tool_call,
                     on_status=self.on_status,
+                    on_transcript=self.on_transcript,
                     safety_identifier=safety_identifier(),
                 )
                 self.client.start()

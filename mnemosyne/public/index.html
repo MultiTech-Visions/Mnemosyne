@@ -25,6 +25,23 @@
   </div>
 </header>
 
+<!-- One toggle per role, drawn by app.js from the list the server sends. A role
+     that is off costs nothing: the model is not offered its tools at all. -->
+<nav class="roles" id="roles" aria-label="What Mnemosyne does on this call"></nav>
+
+<!-- Sales advisor: appears when the model passes a note. Same ListPanel module
+     as every other list, newest first, with its own item renderer. -->
+<section class="advice" id="advice-panel" data-kind="advice" data-fresh="false" hidden>
+  <div class="panel-head">
+    <h2>Sales advisor</h2>
+    <div class="panel-actions">
+      <button type="button" id="advice-hide">Hide</button>
+      <button type="button" data-action="clear" class="danger">Clear</button>
+    </div>
+  </div>
+  <ul class="advice-list" data-items></ul>
+</section>
+
 <!-- Train of Thought: hidden until the model calls what_was_i_talking_about,
      then auto-hides again. -->
 <section class="thoughts" id="thought-panel" hidden>
@@ -61,9 +78,22 @@
 </main>
 
 <footer class="footer">
-  <button type="button" id="export-combined">Combined summary</button>
+  <div class="footer-actions">
+    <button type="button" id="debrief" class="primary">Debrief this call</button>
+    <button type="button" id="export-combined">Raw export</button>
+    <button type="button" id="new-session" class="danger">New session</button>
+  </div>
   <span class="stats" id="stats"></span>
 </footer>
+
+<dialog class="modal debrief" id="debrief-dialog">
+  <h3 id="debrief-headline">Debrief</h3>
+  <div id="debrief-body"></div>
+  <p class="debrief-path" id="debrief-path"></p>
+  <div class="modal-actions">
+    <button type="button" id="debrief-close">Close</button>
+  </div>
+</dialog>
 
 <dialog class="modal" id="confirm">
   <h3 id="confirm-title">Are you sure?</h3>
@@ -123,6 +153,25 @@
     <textarea id="set-context" rows="3"
       placeholder="e.g. This is a weekly standup with the platform team. The user is the manager."></textarea>
     <small>Anything the model cannot know from the audio alone.</small>
+  </label>
+
+  <label class="field">
+    <span>Sales briefing <small class="inline">used while Sales advisor is on</small></span>
+    <textarea id="set-sales-briefing" rows="5"
+      placeholder="What you sell and who it is for. Pricing. The three things that set you apart. The objections you usually hear, and how you answer them."></textarea>
+    <small>The advisor only states facts it finds here or hears on the call. Without a
+      briefing it sticks to questions.</small>
+  </label>
+
+  <label class="field">
+    <span>Debrief model</span>
+    <select id="set-summary-model">
+      <option value="gpt-6.3-astra">gpt-6.3-astra (most capable)</option>
+      <option value="gpt-6.2-sol">gpt-6.2-sol (balanced)</option>
+      <option value="gpt-6.1-terra">gpt-6.1-terra (fast)</option>
+      <option value="gpt-6-luna">gpt-6-luna (cheapest)</option>
+    </select>
+    <small>Writes the after-the-call debrief. One request per debrief.</small>
   </label>
 
   <label class="field">

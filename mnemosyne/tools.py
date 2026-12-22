@@ -3,6 +3,10 @@
 Adding a tool is one `Tool(...)` entry in TOOLS. There is no if/elif chain and
 no match statement to extend — DISPATCH is built from the list (handoff §6).
 
+Every tool names the role (roles.py) it belongs to. A tool is only offered to
+the model, and only accepted from it, while that role is switched on.
+`continue_waiting` belongs to no role and is always available.
+
 The no-silent-defaults rule lives here, at the boundary where model output
 enters the app:
 
@@ -21,7 +25,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from . import enrich
+from . import enrich, roles
 from .store import Store, coerce_severity
 
 log = logging.getLogger(__name__)
@@ -29,6 +33,13 @@ log = logging.getLogger(__name__)
 PRIORITIES = ("high", "medium", "low")
 IMPORTANCES = ("high", "medium", "low")
 THOUGHT_HISTORY = 5  # the panel shows the 5 most recent points
+
+# What kind of opening a sales note answers. Shown as the card's label.
+SALES_SIGNALS = (
+    "pain_point", "goal", "buying_signal", "objection",
+    "competitor", "budget", "decision_process", "timeline",
+)
+SALES_POINTS_MIN, SALES_POINTS_MAX = 2, 4
 
 
 class ToolPayloadError(ValueError):
@@ -60,6 +71,25 @@ def require_number(payload: dict[str, Any], field: str, tool: str, lo: float, hi
     return float(value)
 
 
+def require_text_list(
+    payload: dict[str, Any], field: str, tool: str, min_items: int, max_items: int
+) -> list[str]:
+    """A list of non-blank strings, within the documented length. Never padded."""
+    value = require(payload, field, tool)
+    if not isinstance(value, list):
+        raise ToolPayloadError(f"{tool}: field {field!r} must be a list, got {type(value).__name__}")
+    if not min_items <= len(value) <= max_items:
+        raise ToolPayloadError(
+            f"{tool}: field {field!r} must have {min_items} to {max_items} entries, got {len(value)}"
+        )
+    cleaned = []
+    for index, entry in enumerate(value):
+        if not isinstance(entry, str) or not entry.strip():
+            raise ToolPayloadError(f"{tool}: {field}[{index}] must be a non-empty string")
+        cleaned.append(entry.strip())
+    return cleaned
+
+
 def optional_text(payload: dict[str, Any], field: str) -> str | None:
     """None when absent or blank. Callers apply a fallback explicitly, or not."""
     value = payload.get(field)
@@ -77,6 +107,9 @@ class ToolContext:
     store: Store
     broadcast: Callable[[dict[str, Any]], Awaitable[None]]
     session_id: str | None = None
+    # Roles switched on right now. A call for a tool whose role is off is
+    # refused: it can only be one that was in flight when the flag changed.
+    roles: frozenset[str] = roles.ALL_KEYS
 
 
 @dataclass(frozen=True)
@@ -85,6 +118,11 @@ class Tool:
     description: str
     parameters: dict[str, Any]
     handler: Callable[[dict[str, Any], ToolContext], Awaitable[dict[str, Any]]]
+    role: str | None  # key of the role this tool belongs to; None = always on
+
+    def __post_init__(self) -> None:
+        if self.role is not None and self.role not in roles.BY_KEY:
+            raise ValueError(f"tool {self.name!r} names unknown role {self.role!r}")
 
     def schema(self) -> dict[str, Any]:
         """The GA session.tools entry. Flat `type: function`, not nested."""
@@ -132,6 +170,10 @@ async def handle_add_task(payload: dict[str, Any], ctx: ToolContext) -> dict[str
         priority = coerce_severity(raw_priority, PRIORITIES, "priority")
 
     context = optional_text(payload, "context")
+    # Owner and deadline are only ever what was said. Absent stays absent:
+    # there is no honest fallback for who owns a task or when it is due.
+    owner = optional_text(payload, "owner")
+    deadline = optional_text(payload, "deadline")
 
     existing = await ctx.store.item_texts("task")
     if enrich.find_duplicate(text, existing) is not None:
@@ -141,6 +183,7 @@ async def handle_add_task(payload: dict[str, Any], ctx: ToolContext) -> dict[str
     item = await ctx.store.add_item(
         "task", text=text, detail=context, severity=priority,
         emoji=None, session_id=ctx.session_id,
+        data={"owner": owner, "deadline": deadline},
     )
     await ctx.broadcast({"type": "item_added", "kind": "task", "item": item})
     return {"ok": True}
@@ -188,6 +231,28 @@ async def handle_what_was_i_talking_about(payload: dict[str, Any], ctx: ToolCont
     )
     recent = await ctx.store.list_items("thought", limit=THOUGHT_HISTORY)
     await ctx.broadcast({"type": "item_added", "kind": "thought", "item": item, "recent": recent})
+    return {"ok": True}
+
+
+async def handle_suggest_sales_point(payload: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """A note passed to the user mid-call: what they said, what to say, the points to hit."""
+    tool = "suggest_sales_point"
+    they_said = require_text(payload, "they_said", tool)
+    say_this = require_text(payload, "say_this", tool)
+    key_points = require_text_list(payload, "key_points", tool, SALES_POINTS_MIN, SALES_POINTS_MAX)
+    signal = coerce_severity(require_text(payload, "signal", tool), SALES_SIGNALS, "signal")
+
+    existing = await ctx.store.item_texts("advice")
+    if enrich.find_duplicate(say_this, existing) is not None:
+        log.info("suggest_sales_point: %r suppressed as a duplicate", say_this)
+        return {"ok": True, "skipped": "duplicate"}
+
+    item = await ctx.store.add_item(
+        "advice", text=say_this, detail=they_said, severity=None,
+        emoji=None, session_id=ctx.session_id,
+        data={"key_points": key_points, "signal": signal},
+    )
+    await ctx.broadcast({"type": "item_added", "kind": "advice", "item": item})
     return {"ok": True}
 
 
@@ -246,6 +311,7 @@ TOOLS: tuple[Tool, ...] = (
             "additionalProperties": False,
         },
         handler=handle_update_emotion_analysis,
+        role="emotion",
     ),
     Tool(
         name="add_task",
@@ -267,13 +333,28 @@ TOOLS: tuple[Tool, ...] = (
                 },
                 "context": {
                     "type": "string",
-                    "description": "Optional. One line on why this came up, or who it is for.",
+                    "description": "Optional. One line on why this came up.",
+                },
+                "owner": {
+                    "type": "string",
+                    "description": (
+                        "Optional. Who has to do it: \"me\" for the user, the person's "
+                        "name if one was spoken, otherwise \"them\". Omit when unclear."
+                    ),
+                },
+                "deadline": {
+                    "type": "string",
+                    "description": (
+                        "Optional. The deadline exactly as spoken, e.g. \"by Friday\". "
+                        "Omit unless one was clearly said."
+                    ),
                 },
             },
             "required": ["task_text"],
             "additionalProperties": False,
         },
         handler=handle_add_task,
+        role="tasks",
     ),
     Tool(
         name="add_topic",
@@ -302,11 +383,12 @@ TOOLS: tuple[Tool, ...] = (
             "additionalProperties": False,
         },
         handler=handle_add_topic,
+        role="topics",
     ),
     Tool(
         name="what_was_i_talking_about",
         description=(
-            "Call when the speaker loses their thread, trails off, self-interrupts, or "
+            "Call when the user loses their thread, trails off, self-interrupts, or "
             "asks aloud what they were saying. Returns the thread to the screen."
         ),
         parameters={
@@ -325,6 +407,53 @@ TOOLS: tuple[Tool, ...] = (
             "additionalProperties": False,
         },
         handler=handle_what_was_i_talking_about,
+        role="thread",
+    ),
+    Tool(
+        name="suggest_sales_point",
+        description=(
+            "Pass the user a sales note the moment the other party says something "
+            "they can use: a pain point, goal, buying signal, objection, competitor, "
+            "budget, decision process or timeline. Only for what the OTHER PARTY said."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "they_said": {
+                    "type": "string",
+                    "description": (
+                        "What the other party said that opened the door, close to "
+                        "their own words. At most 15 words."
+                    ),
+                },
+                "say_this": {
+                    "type": "string",
+                    "description": (
+                        "One or two sentences the user could say next, first person, "
+                        "plain spoken English, tied to what they said."
+                    ),
+                },
+                "key_points": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": SALES_POINTS_MIN,
+                    "maxItems": SALES_POINTS_MAX,
+                    "description": (
+                        "Two to four bullets, at most six words each: the facts or "
+                        "moves that matter, readable at a glance."
+                    ),
+                },
+                "signal": {
+                    "type": "string",
+                    "enum": list(SALES_SIGNALS),
+                    "description": "Which kind of opening this was.",
+                },
+            },
+            "required": ["they_said", "say_this", "key_points", "signal"],
+            "additionalProperties": False,
+        },
+        handler=handle_suggest_sales_point,
+        role="sales",
     ),
     Tool(
         name="continue_waiting",
@@ -345,14 +474,29 @@ TOOLS: tuple[Tool, ...] = (
             "additionalProperties": False,
         },
         handler=handle_continue_waiting,
+        role=None,
     ),
 )
 
 DISPATCH: dict[str, Tool] = {tool.name: tool for tool in TOOLS}
 
 
-def schemas() -> list[dict[str, Any]]:
-    return [tool.schema() for tool in TOOLS]
+def offered(enabled: frozenset[str]) -> list[Tool]:
+    """The tools the model gets while these roles are on."""
+    return [tool for tool in TOOLS if tool.role is None or tool.role in enabled]
+
+
+def schemas(enabled: frozenset[str]) -> list[dict[str, Any]]:
+    return [tool.schema() for tool in offered(enabled)]
+
+
+def has_work(enabled: frozenset[str]) -> bool:
+    """False when the only tool left is the no-op.
+
+    With nothing for the model to do there is no point asking it for a
+    response after every turn — that is audio billed to hear "nothing here".
+    """
+    return any(tool.role is not None for tool in offered(enabled))
 
 
 async def dispatch(name: str, payload: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -365,6 +509,9 @@ async def dispatch(name: str, payload: dict[str, Any], ctx: ToolContext) -> dict
     if tool is None:
         log.error("model called unknown tool %r", name)
         return {"ok": False, "error": f"unknown tool {name!r}"}
+    if tool.role is not None and tool.role not in ctx.roles:
+        log.warning("tool %s refused: the %r role is switched off", name, tool.role)
+        return {"ok": False, "error": f"{name} is switched off for this conversation"}
     try:
         return await tool.handler(payload, ctx)
     except (ToolPayloadError, ValueError) as exc:

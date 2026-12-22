@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import pytest
 
-from mnemosyne import enrich, tools
+from mnemosyne import enrich, roles, tools
+from mnemosyne.store import KINDS
 from mnemosyne.tools import ToolContext, ToolPayloadError
+
+SALES_NOTE = {
+    "they_said": "we lose two days a month reconciling by hand",
+    "say_this": "That is exactly what we take off your plate. Most teams get those two days back.",
+    "key_points": ["Two days back monthly", "No migration needed", "Offer the pilot"],
+    "signal": "pain_point",
+}
 
 
 @pytest.fixture
@@ -18,7 +26,7 @@ class TestDispatchMap:
         assert set(tools.DISPATCH) == {tool.name for tool in tools.TOOLS}
 
     def test_schemas_are_the_flat_ga_function_shape(self):
-        for schema in tools.schemas():
+        for schema in tools.schemas(roles.ALL_KEYS):
             assert schema["type"] == "function"
             assert isinstance(schema["name"], str) and schema["name"]
             assert schema["parameters"]["type"] == "object"
@@ -29,6 +37,86 @@ class TestDispatchMap:
     async def test_unknown_tool_is_reported_not_raised(self, ctx):
         result = await tools.dispatch("no_such_tool", {}, ctx)
         assert result["ok"] is False and "unknown tool" in result["error"]
+
+
+class TestRoles:
+    """A tool is offered, and accepted, only while its role is switched on."""
+
+    def test_every_tool_but_the_no_op_belongs_to_a_role(self):
+        unowned = [tool.name for tool in tools.TOOLS if tool.role is None]
+        assert unowned == ["continue_waiting"]
+
+    def test_only_the_tools_of_enabled_roles_are_offered(self):
+        names = {schema["name"] for schema in tools.schemas(frozenset({"topics", "tasks"}))}
+        assert names == {"add_topic", "add_task", "continue_waiting"}
+
+    def test_the_no_op_is_always_offered(self):
+        assert [s["name"] for s in tools.schemas(frozenset())] == ["continue_waiting"]
+
+    def test_a_role_with_no_tools_gives_the_model_no_work(self):
+        assert tools.has_work(frozenset({"transcript"})) is False
+        assert tools.has_work(frozenset({"transcript", "sales"})) is True
+
+    def test_a_tool_cannot_name_a_role_that_does_not_exist(self):
+        with pytest.raises(ValueError, match="unknown role"):
+            tools.Tool(name="x", description="x", parameters={}, handler=None, role="sandwich")
+
+    async def test_a_call_for_a_switched_off_role_is_refused(self, store, broadcasts):
+        ctx = ToolContext(store=store, broadcast=broadcasts, roles=frozenset({"topics"}))
+        result = await tools.dispatch("suggest_sales_point", dict(SALES_NOTE), ctx)
+        assert result["ok"] is False and "switched off" in result["error"]
+        assert await store.list_items("advice") == []
+        assert broadcasts.sent == []
+
+
+class TestSalesNote:
+    async def test_a_note_lands_with_its_points_and_is_broadcast(self, ctx, broadcasts):
+        result = await tools.dispatch("suggest_sales_point", dict(SALES_NOTE), ctx)
+        assert result == {"ok": True}
+        item, = await ctx.store.list_items("advice")
+        assert item["text"] == SALES_NOTE["say_this"]
+        assert item["detail"] == SALES_NOTE["they_said"]
+        assert item["data"] == {"key_points": SALES_NOTE["key_points"], "signal": "pain_point"}
+        assert broadcasts.sent[-1] == {"type": "item_added", "kind": "advice", "item": item}
+
+    @pytest.mark.parametrize("field", ["they_said", "say_this", "key_points", "signal"])
+    async def test_every_field_is_required(self, ctx, field):
+        payload = {key: value for key, value in SALES_NOTE.items() if key != field}
+        result = await tools.dispatch("suggest_sales_point", payload, ctx)
+        assert result["ok"] is False and field in result["error"]
+        assert await ctx.store.list_items("advice") == []
+
+    @pytest.mark.parametrize("points", [[], ["only one"], ["a", "b", "c", "d", "e"], "not a list",
+                                        ["fine", ""], ["fine", 7]])
+    async def test_key_points_must_be_two_to_four_real_strings(self, ctx, points):
+        result = await tools.dispatch("suggest_sales_point", {**SALES_NOTE, "key_points": points}, ctx)
+        assert result["ok"] is False and "key_points" in result["error"]
+        assert await ctx.store.list_items("advice") == []
+
+    async def test_an_unknown_signal_is_rejected_rather_than_defaulted(self, ctx):
+        result = await tools.dispatch("suggest_sales_point", {**SALES_NOTE, "signal": "vibes"}, ctx)
+        assert result["ok"] is False and "signal" in result["error"]
+
+    async def test_a_repeated_suggestion_is_suppressed(self, ctx):
+        await tools.dispatch("suggest_sales_point", dict(SALES_NOTE), ctx)
+        again = {**SALES_NOTE, "say_this": "That is what we take off your plate, teams get two days back."}
+        result = await tools.dispatch("suggest_sales_point", again, ctx)
+        assert result["skipped"] == "duplicate"
+        assert len(await ctx.store.list_items("advice")) == 1
+
+
+class TestTaskOwnership:
+    async def test_owner_and_deadline_are_kept_as_spoken(self, ctx):
+        await tools.dispatch("add_task", {"task_text": "Send the revised quote",
+                                          "owner": "me", "deadline": "by Friday"}, ctx)
+        item, = await ctx.store.list_items("task")
+        assert item["data"] == {"owner": "me", "deadline": "by Friday"}
+
+    async def test_an_unstated_owner_or_deadline_stays_empty(self, ctx):
+        """There is no honest fallback for who owns a task or when it is due."""
+        await tools.dispatch("add_task", {"task_text": "Urgent: fix the deadline bug today"}, ctx)
+        item, = await ctx.store.list_items("task")
+        assert item["data"] == {"owner": None, "deadline": None}
 
 
 class TestRequiredFields:
@@ -129,7 +217,7 @@ class TestBehaviour:
         result = await tools.dispatch("continue_waiting", {"keep_waiting": True}, ctx)
         assert result["ok"] is True
         assert broadcasts.sent[-1] == {"type": "waiting"}
-        assert await ctx.store.all_items() == {"task": [], "topic": [], "thought": []}
+        assert await ctx.store.all_items() == {kind: [] for kind in KINDS}
 
     async def test_continue_waiting_rejects_a_non_boolean(self, ctx):
         result = await tools.dispatch("continue_waiting", {"keep_waiting": "yes"}, ctx)

@@ -8,6 +8,11 @@ The two streams are aligned by wall-clock timestamp rather than by sample count.
 Two independent audio devices have two independent clocks; over a 45-minute
 meeting they drift, and anything that assumes "n samples from A lines up with n
 samples from B" slowly smears the far end against the near end.
+
+The model is sent the mix, because the Realtime API takes one mono stream. But
+each mixed frame also carries the level of each source on its own, measured
+before they were summed. That is the only point at which "who is talking" is a
+fact rather than a guess, and speakers.py turns it into speaker labels.
 """
 
 from __future__ import annotations
@@ -53,6 +58,20 @@ class DeviceLost(RuntimeError):
 
 class AudioUnavailable(RuntimeError):
     """Capture could not be started at all (no WASAPI, no device, bad config)."""
+
+
+@dataclass(frozen=True)
+class MixedFrame:
+    """One frame for the model, plus how loud each side was inside it."""
+    pcm: bytes          # 24 kHz mono PCM16, both sources summed
+    far_level: float    # RMS of the far end alone, after gain, 0..1
+    near_level: float   # RMS of the microphone alone, after gain, 0..1
+
+
+def _rms(samples: np.ndarray) -> float:
+    if samples.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
 
 
 @dataclass(frozen=True)
@@ -291,7 +310,7 @@ class AudioCapture:
         self.near_gain = near_gain
         self._on_error = on_error
 
-        self.frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=200)
+        self.frames: asyncio.Queue[MixedFrame] = asyncio.Queue(maxsize=200)
         self.far = TimestampedBuffer("loopback")
         self.near = TimestampedBuffer("microphone")
 
@@ -385,22 +404,32 @@ class AudioCapture:
 
     # -- mixing ----------------------------------------------------------
 
-    def mix_window(self, t0: float, t1: float) -> bytes:
+    def mix_window(self, t0: float, t1: float) -> MixedFrame:
         """Both sources over [t0, t1), summed in float32 and clip-guarded.
 
         Adding two int16 arrays wraps: two loud-ish sources sum past 32767 and
         come out the far side as a crack. Sum in float, then clip.
+
+        The per-source levels are taken here, from the same read, so the mix
+        and its speaker measurement can never describe different audio.
         """
         far, _ = self.far.read(t0, t1)
         near, _ = self.near.read(t0, t1)
-        mixed = far * self.far_gain + near * self.near_gain
+        far = far * self.far_gain
+        near = near * self.near_gain
+        far_level, near_level = _rms(far), _rms(near)
+        mixed = far + near
         peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
         if peak > 1.0:
             self._clipped_frames += 1
             if self._clipped_frames % 50 == 1:
                 log.warning("mix clipping (peak %.2f); lower far/near gain", peak)
             np.clip(mixed, -1.0, 1.0, out=mixed)
-        return (mixed * 32767.0).astype("<i2").tobytes()
+        return MixedFrame(
+            pcm=(mixed * 32767.0).astype("<i2").tobytes(),
+            far_level=far_level,
+            near_level=near_level,
+        )
 
     async def _mix_loop(self) -> None:
         frame_s = FRAME_MS / 1000.0

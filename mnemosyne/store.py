@@ -1,8 +1,12 @@
 """SQLite persistence. The single surface for durable state.
 
-Tasks, topics and thoughts are three instances of one pattern — a typed list of
-items with an id, a timestamp, an enum severity and some text — so they share
-one table and one set of operations rather than being triplicated (handoff §6).
+Tasks, topics, thoughts, sales notes and transcript lines are instances of one
+pattern — a typed list of items with an id, a timestamp, some text and an
+optional severity — so they share one table and one set of operations rather
+than being copied per kind (handoff §6). Whatever a kind needs beyond those
+columns (a task's owner and deadline, a sales note's bullets, a transcript
+line's speaker) goes in the JSON `data` column, so a new kind never needs a new
+column either.
 
 Every state change is one transaction. The connection lives on a single
 background thread because sqlite3 objects are not safe to share across threads
@@ -19,13 +23,17 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import roles
+
 log = logging.getLogger(__name__)
 
-# The three list kinds. Adding a fourth means adding it here and configuring the
-# UI list module once more — no new table, no new query.
-KINDS = ("task", "topic", "thought")
+# The list kinds. Adding one means adding it here and configuring the UI list
+# module once more — no new table, no new query.
+KINDS = ("task", "topic", "thought", "advice", "utterance")
 
-SEVERITY_FIELD = {"task": "priority", "topic": "importance", "thought": None}
+# What the page is sent when it loads. The transcript is kept out: it is only
+# read by the debrief, and an hour of it is hundreds of rows the UI never draws.
+SNAPSHOT_KINDS = tuple(kind for kind in KINDS if kind != "utterance")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -36,7 +44,8 @@ CREATE TABLE IF NOT EXISTS items (
     detail     TEXT,
     severity   TEXT,
     emoji      TEXT,
-    session_id TEXT
+    session_id TEXT,
+    data       TEXT
 );
 CREATE INDEX IF NOT EXISTS items_kind_created ON items (kind, created_at);
 
@@ -66,10 +75,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "far_gain": 1.0,
     "near_gain": 1.0,
     "thought_visible_ms": 15000,
+    "advice_fresh_ms": 45000,
+    "transcription_model": "gpt-transcribe",
+    "summary_model": "gpt-6.2-sol",
+    # One on/off flag per role, plus any briefing a role declares.
+    **roles.setting_defaults(),
 }
 
 
 def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
+    raw_data = row["data"]
     return {
         "id": row["id"],
         "kind": row["kind"],
@@ -78,7 +93,56 @@ def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
         "detail": row["detail"],
         "severity": row["severity"],
         "emoji": row["emoji"],
+        # Written by add_item with json.dumps; if it does not parse, the row is
+        # corrupt and that should be loud.
+        "data": json.loads(raw_data) if raw_data is not None else None,
     }
+
+
+def _check_kinds(kinds: Iterable[str]) -> tuple[str, ...]:
+    kinds = tuple(kinds)
+    if not kinds:
+        raise ValueError("at least one item kind is required")
+    for kind in kinds:
+        if kind not in KINDS:
+            raise ValueError(f"unknown item kind {kind!r}")
+    return kinds
+
+
+def _items_sync(conn: sqlite3.Connection, kinds: tuple[str, ...]) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {kind: [] for kind in kinds}
+    marks = ", ".join("?" for _ in kinds)
+    for row in conn.execute(
+        f"SELECT * FROM items WHERE kind IN ({marks}) ORDER BY created_at ASC, id ASC", kinds
+    ):
+        grouped[row["kind"]].append(_row_to_item(row))
+    return grouped
+
+
+def _emotion_sync(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM emotion WHERE id = 1").fetchone()
+    if row is None:
+        return None
+    return {
+        "updated_at": row["updated_at"],
+        "primary_emotion": row["primary_emotion"],
+        "intensity": row["intensity"],
+        "emoji": row["emoji"],
+        "advice": row["advice"],
+    }
+
+
+def _settings_sync(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Defaults overlaid with whatever has been persisted."""
+    merged = dict(DEFAULT_SETTINGS)
+    for row in conn.execute("SELECT key, value FROM settings"):
+        if row["key"] not in DEFAULT_SETTINGS:
+            continue  # drop settings from an older build
+        try:
+            merged[row["key"]] = json.loads(row["value"])
+        except json.JSONDecodeError:
+            log.warning("settings: %s is not valid JSON, using default", row["key"])
+    return merged
 
 
 class Store:
@@ -99,6 +163,11 @@ class Store:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
+        # A database from before the `data` column existed: add it in place.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(items)")}
+        if "data" not in columns:
+            conn.execute("ALTER TABLE items ADD COLUMN data TEXT")
+            log.info("store: added the items.data column to an older database")
         conn.commit()
         self._conn = conn
         log.info("store open at %s", self.path)
@@ -142,16 +211,26 @@ class Store:
         severity: str | None,
         emoji: str | None,
         session_id: str | None = None,
+        data: dict[str, Any] | None = None,
+        created_at: float | None = None,
     ) -> dict[str, Any]:
-        if kind not in KINDS:
-            raise ValueError(f"unknown item kind {kind!r}")
-        created_at = time.time()
+        """Add one item.
+
+        `data` holds whatever the kind needs beyond the shared columns.
+        `created_at` is for an item that describes an earlier moment than the
+        one it is stored at (a transcript line arrives after it was spoken);
+        None means now.
+        """
+        _check_kinds((kind,))
+        if created_at is None:
+            created_at = time.time()
+        encoded = json.dumps(data) if data is not None else None
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             cur = conn.execute(
-                "INSERT INTO items (kind, created_at, text, detail, severity, emoji, session_id)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (kind, created_at, text, detail, severity, emoji, session_id),
+                "INSERT INTO items (kind, created_at, text, detail, severity, emoji, session_id, data)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (kind, created_at, text, detail, severity, emoji, session_id, encoded),
             )
             return {
                 "id": cur.lastrowid,
@@ -161,13 +240,13 @@ class Store:
                 "detail": detail,
                 "severity": severity,
                 "emoji": emoji,
+                "data": data,
             }
 
         return await self._write(op)
 
     async def list_items(self, kind: str, limit: int | None = None) -> list[dict[str, Any]]:
-        if kind not in KINDS:
-            raise ValueError(f"unknown item kind {kind!r}")
+        _check_kinds((kind,))
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             sql = "SELECT * FROM items WHERE kind = ? ORDER BY created_at ASC, id ASC"
@@ -181,14 +260,9 @@ class Store:
 
         return await self._read(op)
 
-    async def all_items(self) -> dict[str, list[dict[str, Any]]]:
-        def op(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
-            grouped: dict[str, list[dict[str, Any]]] = {kind: [] for kind in KINDS}
-            for row in conn.execute("SELECT * FROM items ORDER BY created_at ASC, id ASC"):
-                grouped.setdefault(row["kind"], []).append(_row_to_item(row))
-            return grouped
-
-        return await self._read(op)
+    async def all_items(self, kinds: Iterable[str] = KINDS) -> dict[str, list[dict[str, Any]]]:
+        """Items grouped by kind, oldest first, for the kinds asked for. One query."""
+        return await self._read(_items_sync, _check_kinds(kinds))
 
     async def item_texts(self, kind: str) -> list[str]:
         """Existing texts for a kind. Feeds duplicate detection in tools.py."""
@@ -210,12 +284,25 @@ class Store:
 
         return await self._write(op)
 
-    async def clear_items(self, kind: str) -> int:
-        if kind not in KINDS:
-            raise ValueError(f"unknown item kind {kind!r}")
+    async def clear_items(self, *kinds: str) -> int:
+        """Delete every item of the given kinds. Returns how many went."""
+        kinds = _check_kinds(kinds)
+        marks = ", ".join("?" for _ in kinds)
 
         def op(conn: sqlite3.Connection) -> int:
-            return conn.execute("DELETE FROM items WHERE kind = ?", (kind,)).rowcount
+            return conn.execute(f"DELETE FROM items WHERE kind IN ({marks})", kinds).rowcount
+
+        return await self._write(op)
+
+    async def reset_session(self) -> int:
+        """Start a new conversation: every item and the emotion go, settings stay.
+
+        One transaction, so a crash cannot leave half of the last call behind.
+        """
+        def op(conn: sqlite3.Connection) -> int:
+            removed = conn.execute("DELETE FROM items").rowcount
+            conn.execute("DELETE FROM emotion")
+            return removed
 
         return await self._write(op)
 
@@ -249,62 +336,61 @@ class Store:
         return await self._write(op)
 
     async def get_emotion(self) -> dict[str, Any] | None:
-        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row = conn.execute("SELECT * FROM emotion WHERE id = 1").fetchone()
-            if row is None:
-                return None
-            return {
-                "updated_at": row["updated_at"],
-                "primary_emotion": row["primary_emotion"],
-                "intensity": row["intensity"],
-                "emoji": row["emoji"],
-                "advice": row["advice"],
-            }
-
-        return await self._read(op)
+        return await self._read(_emotion_sync)
 
     # -- settings --------------------------------------------------------
 
     async def get_settings(self) -> dict[str, Any]:
         """Defaults overlaid with whatever has been persisted."""
-        def op(conn: sqlite3.Connection) -> dict[str, Any]:
-            merged = dict(DEFAULT_SETTINGS)
-            for row in conn.execute("SELECT key, value FROM settings"):
-                if row["key"] not in DEFAULT_SETTINGS:
-                    continue  # drop settings from an older build
-                try:
-                    merged[row["key"]] = json.loads(row["value"])
-                except json.JSONDecodeError:
-                    log.warning("settings: %s is not valid JSON, using default", row["key"])
-            return merged
-
-        return await self._read(op)
+        return await self._read(_settings_sync)
 
     async def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
         unknown = set(values) - set(DEFAULT_SETTINGS)
         if unknown:
             raise ValueError(f"unknown setting(s): {', '.join(sorted(unknown))}")
+        # Refuse a wrong-typed value here, before it is persisted: a stored
+        # "yes" where a flag belongs would fail every start-up after this one.
+        for key, value in values.items():
+            default = DEFAULT_SETTINGS[key]
+            if isinstance(default, bool):
+                ok = isinstance(value, bool)
+            elif isinstance(default, (int, float)):
+                ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            else:
+                ok = isinstance(value, type(default))
+            if not ok:
+                raise ValueError(
+                    f"setting {key!r} must be {type(default).__name__}, got {type(value).__name__}"
+                )
 
-        def op(conn: sqlite3.Connection) -> None:
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.executemany(
                 "INSERT INTO settings (key, value) VALUES (?, ?)"
                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [(key, json.dumps(value)) for key, value in values.items()],
             )
+            return _settings_sync(conn)  # same trip: write, then read back
 
-        await self._write(op)
-        return await self.get_settings()
+        return await self._write(op)
 
     # -- export ----------------------------------------------------------
 
-    async def snapshot(self) -> dict[str, Any]:
-        """Everything the UI needs to render itself from cold."""
-        items = await self.all_items()
-        return {
-            "items": items,
-            "emotion": await self.get_emotion(),
-            "settings": await self.get_settings(),
-        }
+    async def snapshot(self, kinds: Iterable[str] = SNAPSHOT_KINDS) -> dict[str, Any]:
+        """Items, emotion and settings in one trip to the database.
+
+        The default is what the page needs to render itself from cold; the
+        debrief passes KINDS to get the transcript as well.
+        """
+        kinds = _check_kinds(kinds)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            return {
+                "items": _items_sync(conn, kinds),
+                "emotion": _emotion_sync(conn),
+                "settings": _settings_sync(conn),
+            }
+
+        return await self._read(op)
 
 
 def coerce_severity(value: str, allowed: Iterable[str], field: str) -> str:

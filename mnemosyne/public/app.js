@@ -1,11 +1,14 @@
 /**
  * Mnemosyne UI.
  *
- * Tasks, topics and thoughts are three instances of one pattern: a typed list of
- * items with an id, a timestamp, an optional enum severity, and
- * render/remove/clear operations. There is ONE ListPanel here, configured three
- * times by the descriptors in LISTS — the old build triplicated all of this
- * (handoff §6).
+ * Tasks, topics, thoughts and sales notes are instances of one pattern: a typed
+ * list of items with an id, a timestamp, an optional enum severity, and
+ * render/remove/clear operations. There is ONE ListPanel here, configured once
+ * per list by the descriptors in LISTS — the old build copied all of this per
+ * list (handoff §6).
+ *
+ * The role toggles are drawn from the list the server sends, so a role added in
+ * roles.py shows up here without a change to this file.
  *
  * Every string that came from the model goes through textContent or a text node.
  * There is no innerHTML on model-supplied data and no hand-rolled escaper to get
@@ -34,6 +37,47 @@ const requireField = (object, key, context) => {
   }
   return value;
 };
+
+/** "Who" and "Due" for anything that has an owner and a deadline. */
+const ownedMeta = (item) => {
+  if (item.data === null) return []; // captured before owner and deadline existed
+  const bits = [];
+  if (item.data.owner) bits.push(`Who: ${item.data.owner}`);
+  if (item.data.deadline) bits.push(`Due: ${item.data.deadline}`);
+  return bits;
+};
+
+/**
+ * One row: time, severity badge, text, then meta and detail lines. Used by
+ * every ListPanel and by the debrief, so a follow-up looks like a task because
+ * it is drawn by the same code.
+ *
+ *   severityField  label for the badge's tooltip, or null for no badge
+ *   meta           (item) => string[] shown under the text, or null
+ */
+function buildItemNode(item, { severityField, meta }) {
+  const node = el('li', 'item');
+  if (item.severity) node.dataset.severity = item.severity;
+
+  if (item.created_at !== null) node.append(el('span', 'item-time', formatTime(item.created_at)));
+
+  if (severityField && item.severity) {
+    const badge = el('span', 'badge', item.severity.toUpperCase());
+    badge.dataset.severity = item.severity;
+    badge.title = `${severityField}: ${item.severity}`;
+    node.append(badge);
+  }
+
+  const body = el('div', 'item-text');
+  body.append(el('span', null, item.emoji ? `${item.emoji} ${item.text}` : item.text));
+  if (meta) {
+    const bits = meta(item);
+    if (bits.length > 0) body.append(el('div', 'item-meta', bits.join('  ·  ')));
+  }
+  if (item.detail) body.append(el('div', 'item-detail', item.detail));
+  node.append(body);
+  return node;
+}
 
 /* -------------------------------------------------------------------- toast */
 
@@ -145,9 +189,10 @@ const bridge = new Bridge(socketUrl);
  * topics and thoughts share this code instead of copying it.
  *
  * descriptor:
- *   kind           server-side list kind ("task" | "topic" | "thought")
+ *   kind           server-side list kind ("task" | "topic" | "thought" | "advice")
  *   root           container element
  *   severityField  label for the severity badge, or null for no badge
+ *   meta           (item) => string[] shown under the text, or null
  *   newestFirst    prepend instead of append
  *   limit          keep at most this many rendered items
  *   showRemove     per-item remove control
@@ -188,30 +233,15 @@ class ListPanel {
   }
 
   render() {
-    this.list.replaceChildren(...this.items.map((item) => this.renderItem(item)));
+    this.list.replaceChildren(...this.items.map((item, index) => this.renderItem(item, index)));
     if (this.countNode) this.countNode.textContent = String(this.items.length);
     if (this.emptyNode) this.emptyNode.hidden = this.items.length > 0;
     this.onRender?.(this.items);
   }
 
-  renderItem(item) {
-    const node = el('li', 'item');
-    if (item.severity) node.dataset.severity = item.severity;
-
-    node.append(el('span', 'item-time', formatTime(item.created_at)));
-
-    if (this.severityField && item.severity) {
-      const badge = el('span', 'badge', item.severity.toUpperCase());
-      badge.dataset.severity = item.severity;
-      badge.title = `${this.severityField}: ${item.severity}`;
-      node.append(badge);
-    }
-
-    const body = el('div', 'item-text');
-    const line = el('span', null, item.emoji ? `${item.emoji} ${item.text}` : item.text);
-    body.append(line);
-    if (item.detail) body.append(el('div', 'item-detail', item.detail));
-    node.append(body);
+  /** `index` is the item's position as displayed; 0 is the top of the list. */
+  renderItem(item, index) {
+    const node = buildItemNode(item, this);
 
     if (this.showRemove) {
       const remove = el('button', 'remove', '×');
@@ -262,6 +292,11 @@ const thoughtPanel = document.getElementById('thought-panel');
 let thoughtTimer = null;
 let thoughtVisibleMs = 15000;
 
+const advicePanel = document.getElementById('advice-panel');
+let adviceTimer = null;
+let adviceFreshMs = 45000;
+let adviceHidden = false; // the user pressed Hide; the next note brings it back
+
 const panels = {};
 
 const LISTS = [
@@ -269,6 +304,7 @@ const LISTS = [
     kind: 'task',
     root: document.querySelector('.panel[data-kind="task"]'),
     severityField: 'Priority',
+    meta: ownedMeta,
     newestFirst: false,
     limit: null,
     showRemove: true,
@@ -278,6 +314,7 @@ const LISTS = [
     kind: 'topic',
     root: document.querySelector('.panel[data-kind="topic"]'),
     severityField: 'Importance',
+    meta: null,
     newestFirst: false,
     limit: null,
     showRemove: true,
@@ -289,6 +326,7 @@ const LISTS = [
     kind: 'thought',
     root: thoughtPanel,
     severityField: null,
+    meta: null,
     newestFirst: true,
     limit: 5,
     showRemove: false,
@@ -300,9 +338,75 @@ const LISTS = [
       thoughtTimer = setTimeout(() => { thoughtPanel.hidden = true; }, thoughtVisibleMs);
     },
   },
+  {
+    // The sales advisor. Newest note on top and drawn in full; the two before
+    // it stay underneath, compact, in case you glanced away.
+    kind: 'advice',
+    root: advicePanel,
+    severityField: null,
+    meta: null,
+    newestFirst: true,
+    limit: 3,
+    showRemove: false,
+    confirmClear: 'Clear the sales notes?',
+    onRender() { syncAdvicePanel(); },
+  },
 ];
 
 for (const descriptor of LISTS) panels[descriptor.kind] = new ListPanel(descriptor);
+
+/**
+ * Sales notes: what they said, what to say, and the points to hit. The top
+ * note is the live one; older ones shrink to a single line.
+ */
+panels.advice.renderItem = function renderAdvice(item, index) {
+  const data = requireField(item, 'data', 'sales note');
+  const current = index === 0;
+  const node = el('li', current ? 'advice-card current' : 'advice-card');
+
+  const head = el('div', 'advice-head');
+  head.append(el('span', 'advice-signal', requireField(data, 'signal', 'sales note').replaceAll('_', ' ')));
+  head.append(el('span', 'item-time', formatTime(item.created_at)));
+  node.append(head);
+
+  if (current) {
+    const heard = el('p', 'advice-heard');
+    heard.append(el('span', 'advice-label', 'They said'), ` “${requireField(item, 'detail', 'sales note')}”`);
+    node.append(heard);
+  }
+
+  const say = el('p', 'advice-say');
+  if (current) say.append(el('span', 'advice-label', 'Say'));
+  say.append(item.text);
+  node.append(say);
+
+  if (current) {
+    const points = el('ul', 'advice-points');
+    for (const point of requireField(data, 'key_points', 'sales note')) points.append(el('li', null, point));
+    node.append(points);
+  }
+  return node;
+};
+
+/** Shown only while the role is on, there is a note, and it was not hidden. */
+function syncAdvicePanel() {
+  const roleOn = currentSettings.role_sales === true;
+  advicePanel.hidden = !roleOn || adviceHidden || panels.advice.items.length === 0;
+}
+
+/** A note just arrived: bring the panel back and mark it live for a while. */
+function flagAdviceFresh() {
+  adviceHidden = false;
+  advicePanel.dataset.fresh = 'true';
+  clearTimeout(adviceTimer);
+  adviceTimer = setTimeout(() => { advicePanel.dataset.fresh = 'false'; }, adviceFreshMs);
+  syncAdvicePanel();
+}
+
+document.getElementById('advice-hide').addEventListener('click', () => {
+  adviceHidden = true;
+  syncAdvicePanel();
+});
 
 /* Thought items render a little differently; same module, overridden renderer. */
 panels.thought.renderItem = function renderThought(item) {
@@ -342,6 +446,36 @@ function renderEmotion(emotion) {
   emotionNodes.advice.textContent = emotion.advice || '';
 }
 
+/** Back to how the header looks before anything has been heard. */
+function resetEmotion() {
+  emotionRoot.dataset.empty = 'true';
+  emotionNodes.emoji.textContent = '😐';
+  emotionNodes.name.textContent = 'Listening';
+  emotionNodes.pct.textContent = '';
+  emotionNodes.bar.style.width = '0';
+  delete emotionNodes.bar.dataset.band;
+  emotionNodes.advice.textContent = 'Waiting for the conversation to start.';
+}
+
+/* -------------------------------------------------------------------- roles */
+
+const rolesNode = document.getElementById('roles');
+let roleList = []; // [{ key, setting, label, blurb }] from the server
+
+function renderRoles(settings) {
+  rolesNode.replaceChildren(...roleList.map((role) => {
+    const on = requireField(settings, role.setting, 'settings');
+    const chip = el('button', 'role-chip', role.label);
+    chip.type = 'button';
+    chip.title = role.blurb;
+    chip.setAttribute('aria-pressed', String(on));
+    chip.addEventListener('click', () => {
+      bridge.send({ type: 'update_settings', settings: { [role.setting]: !on } });
+    });
+    return chip;
+  }));
+}
+
 /* ------------------------------------------------------------------- status */
 
 const connNode = document.getElementById('conn');
@@ -357,6 +491,7 @@ function renderStats(status) {
   if (!status) return;
   const bits = [];
   if (status.model) bits.push(status.model);
+  if (status.turns_heard !== undefined) bits.push(`${status.turns_heard} turns heard`);
   if (status.tool_calls !== undefined) bits.push(`${status.tool_calls} tool calls`);
   if (status.dropped_frames) bits.push(`${status.dropped_frames} frames dropped`);
   if (status.expires_in_s != null) bits.push(`session ${Math.floor(status.expires_in_s / 60)}m left`);
@@ -375,6 +510,8 @@ const settingsInputs = {
   silenceVal: document.getElementById('set-silence-val'),
   eagerness: document.getElementById('set-eagerness'),
   context: document.getElementById('set-context'),
+  salesBriefing: document.getElementById('set-sales-briefing'),
+  summaryModel: document.getElementById('set-summary-model'),
   apiKey: document.getElementById('set-api-key'),
   apiKeyState: document.getElementById('api-key-state'),
   serverFields: document.getElementById('server-vad-fields'),
@@ -399,8 +536,13 @@ function renderSettings(settings, apiKeySet) {
   settingsInputs.silence.value = settings.vad_silence_ms;
   settingsInputs.silenceVal.textContent = `${settings.vad_silence_ms} ms`;
   settingsInputs.eagerness.value = settings.vad_eagerness;
-  settingsInputs.context.value = settings.session_context || '';
-  thoughtVisibleMs = settings.thought_visible_ms ?? 15000;
+  settingsInputs.context.value = settings.session_context;
+  settingsInputs.salesBriefing.value = requireField(settings, 'sales_briefing', 'settings');
+  settingsInputs.summaryModel.value = requireField(settings, 'summary_model', 'settings');
+  thoughtVisibleMs = requireField(settings, 'thought_visible_ms', 'settings');
+  adviceFreshMs = requireField(settings, 'advice_fresh_ms', 'settings');
+  renderRoles(settings);
+  syncAdvicePanel();
   if (apiKeySet !== undefined) {
     settingsInputs.apiKeyState.textContent = apiKeySet
       ? 'A key is stored in .env on this machine. It never reaches the browser.'
@@ -432,6 +574,8 @@ document.getElementById('settings-save').addEventListener('click', () => {
     vad_silence_ms: Number(settingsInputs.silence.value),
     vad_eagerness: settingsInputs.eagerness.value,
     session_context: settingsInputs.context.value,
+    sales_briefing: settingsInputs.salesBriefing.value,
+    summary_model: settingsInputs.summaryModel.value,
   };
   const key = settingsInputs.apiKey.value.trim();
   if (key) settings.openai_api_key = key;
@@ -450,35 +594,125 @@ settingsDialog.addEventListener('cancel', () => {
 
 document.getElementById('export-combined').addEventListener('click', async () => {
   const ok = await confirmAction({
-    title: 'Write a combined summary?',
+    title: 'Write a raw export?',
     body: sendEmailEnabled
-      ? 'Tasks, topics and the train of thought will be written to one file and emailed.'
-      : 'Tasks, topics and the train of thought will be written to one file in the exports folder.',
-    okLabel: sendEmailEnabled ? 'Write and send' : 'Write summary',
+      ? 'Everything captured will be written to one file, as captured, and emailed. No AI summary.'
+      : 'Everything captured will be written to one file in the exports folder, as captured. No AI summary.',
+    okLabel: sendEmailEnabled ? 'Write and send' : 'Write export',
     danger: false,
   });
   if (ok) {
-    bridge.send({ type: 'export', kinds: ['task', 'topic', 'thought'], send_email: sendEmailEnabled });
+    bridge.send({
+      type: 'export',
+      kinds: ['task', 'topic', 'advice', 'thought'],
+      send_email: sendEmailEnabled,
+    });
   }
+});
+
+/* ------------------------------------------------------------------ debrief */
+
+const debriefButton = document.getElementById('debrief');
+const debriefDialog = document.getElementById('debrief-dialog');
+const debriefNodes = {
+  headline: document.getElementById('debrief-headline'),
+  body: document.getElementById('debrief-body'),
+  path: document.getElementById('debrief-path'),
+};
+
+function setDebriefBusy(busy) {
+  debriefButton.disabled = busy;
+  debriefButton.textContent = busy ? 'Writing the debrief…' : 'Debrief this call';
+}
+
+debriefButton.addEventListener('click', async () => {
+  const ok = await confirmAction({
+    title: 'Write the debrief?',
+    body: `The transcript and everything captured go to OpenAI in one request and come back as a rundown plus the follow-ups: who each goes to, how important it is, and any deadline. ${
+      sendEmailEnabled
+        ? 'It is shown here, saved to the exports folder and emailed.'
+        : 'It is shown here and saved to the exports folder.'}`,
+    okLabel: 'Write debrief',
+    danger: false,
+  });
+  if (ok) bridge.send({ type: 'debrief', send_email: sendEmailEnabled });
+});
+
+document.getElementById('debrief-close').addEventListener('click', () => debriefDialog.close());
+
+function showDebrief(message) {
+  const debrief = requireField(message, 'debrief', 'debrief_ready');
+  const followUps = requireField(debrief, 'follow_ups', 'debrief');
+  const keyPoints = requireField(debrief, 'key_points', 'debrief');
+
+  debriefNodes.headline.textContent = requireField(debrief, 'headline', 'debrief');
+
+  const nodes = [el('p', 'debrief-rundown', requireField(debrief, 'rundown', 'debrief'))];
+
+  if (keyPoints.length > 0) {
+    const points = el('ul', 'debrief-points');
+    for (const point of keyPoints) points.append(el('li', null, point));
+    nodes.push(points);
+  }
+
+  nodes.push(el('h4', null, `Follow-ups and action items (${followUps.length})`));
+  if (followUps.length === 0) {
+    nodes.push(el('p', 'empty', 'Nothing needs following up.'));
+  } else {
+    const list = el('ul', 'items');
+    for (const entry of followUps) {
+      // Same shape as a task, so it goes through the same row builder.
+      list.append(buildItemNode({
+        created_at: null,
+        text: requireField(entry, 'action', 'follow-up'),
+        detail: entry.why,
+        severity: requireField(entry, 'importance', 'follow-up'),
+        emoji: null,
+        data: { owner: requireField(entry, 'owner', 'follow-up'), deadline: entry.deadline },
+      }, { severityField: 'Importance', meta: ownedMeta }));
+    }
+    nodes.push(list);
+  }
+
+  debriefNodes.body.replaceChildren(...nodes);
+  debriefNodes.path.textContent = message.sent_to
+    ? `Saved to ${message.path} and sent to ${message.sent_to}.`
+    : `Saved to ${message.path}`;
+  debriefDialog.showModal();
+}
+
+/* -------------------------------------------------------------- new session */
+
+document.getElementById('new-session').addEventListener('click', async () => {
+  const ok = await confirmAction({
+    title: 'Start a new session?',
+    body: 'Every task, topic, sales note and the transcript from this call will be permanently deleted, and the listener starts fresh. Write the debrief first if you want one.',
+    okLabel: 'Start new session',
+  });
+  if (ok) bridge.send({ type: 'new_session' });
 });
 
 /* --------------------------------------------------------- message handlers */
 
 bridge
   .on('hydrate', (message) => {
-    const items = message.items || {};
-    for (const kind of Object.keys(panels)) panels[kind].setItems(items[kind] || []);
-    renderEmotion(message.emotion);
-    renderSettings(message.settings, message.api_key_set);
+    const items = requireField(message, 'items', 'hydrate');
+    roleList = requireField(message, 'roles', 'hydrate');
+    // Settings first: the panels read them when they render.
+    renderSettings(requireField(message, 'settings', 'hydrate'), message.api_key_set);
+    for (const kind of Object.keys(panels)) panels[kind].setItems(requireField(items, kind, 'hydrate.items'));
+    if (message.emotion === null) resetEmotion(); else renderEmotion(message.emotion);
     renderStats(message.status);
     sendEmailEnabled = Boolean(message.smtp_configured);
+    setDebriefBusy(requireField(message, 'debrief_running', 'hydrate'));
     // The panel starts hidden; hydration should not pop it open on load.
-    if (message.items?.thought?.length) thoughtPanel.hidden = true;
+    if (items.thought.length > 0) thoughtPanel.hidden = true;
   })
   .on('item_added', (message) => {
     const panel = panels[requireField(message, 'kind', 'item_added')];
     if (!panel) throw new Error(`no panel for kind "${message.kind}"`);
     panel.add(requireField(message, 'item', 'item_added'));
+    if (message.kind === 'advice') flagAdviceFresh();
   })
   .on('item_removed', (message) => {
     panels[message.kind]?.remove(message.id);
@@ -488,8 +722,13 @@ bridge
   })
   .on('emotion', (message) => renderEmotion(message.emotion))
   .on('settings', (message) => {
-    renderSettings(message.settings, message.api_key_set);
-    toast('Settings saved.');
+    const settings = requireField(message, 'settings', 'settings');
+    // Say which role flipped when that is what changed; "saved" otherwise.
+    const flipped = roleList.filter((role) => currentSettings[role.setting] !== settings[role.setting]);
+    renderSettings(settings, message.api_key_set);
+    toast(flipped.length > 0
+      ? flipped.map((role) => `${role.label} ${settings[role.setting] ? 'on' : 'off'}`).join(' · ')
+      : 'Settings saved.');
   })
   .on('waiting', () => { /* the model explicitly chose to do nothing */ })
   .on('status', (message) => {
@@ -497,7 +736,24 @@ bridge
     renderStats(message);
     if (message.state === 'fatal') {
       toast(message.detail || 'The listening session stopped.', 'error');
+    } else if ((message.state === 'error' || message.state === 'warning') && message.detail) {
+      // An API error is never left as a tooltip on a small pill.
+      toast(message.detail, 'error');
     }
+  })
+  .on('debrief_started', () => setDebriefBusy(true))
+  .on('debrief_ready', (message) => {
+    setDebriefBusy(false);
+    showDebrief(message);
+  })
+  .on('debrief_failed', (message) => {
+    setDebriefBusy(false);
+    toast(requireField(message, 'message', 'debrief_failed'), 'error');
+  })
+  .on('session_reset', () => {
+    for (const kind of Object.keys(panels)) panels[kind].setItems([]);
+    resetEmotion();
+    toast('New session started.');
   })
   .on('export_ready', (message) => {
     toast(message.sent_to

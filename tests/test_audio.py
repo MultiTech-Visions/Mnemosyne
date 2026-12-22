@@ -116,7 +116,7 @@ class TestMix:
         n = TARGET_RATE // 50
         cap.far.append(np.full(n, 0.25, dtype=np.float32), 0.02, 0.02)
         cap.near.append(np.full(n, 0.25, dtype=np.float32), 0.02, 0.02)
-        pcm = np.frombuffer(cap.mix_window(0.0, 0.02), dtype="<i2")
+        pcm = np.frombuffer(cap.mix_window(0.0, 0.02).pcm, dtype="<i2")
         assert pcm.size == n
         assert np.allclose(pcm, int(0.5 * 32767), atol=2)
 
@@ -129,7 +129,7 @@ class TestMix:
         n = TARGET_RATE // 50
         cap.far.append(np.full(n, 0.9, dtype=np.float32), 0.02, 0.02)
         cap.near.append(np.full(n, 0.9, dtype=np.float32), 0.02, 0.02)
-        pcm = np.frombuffer(cap.mix_window(0.0, 0.02), dtype="<i2")
+        pcm = np.frombuffer(cap.mix_window(0.0, 0.02).pcm, dtype="<i2")
         assert pcm.min() > 0, "sum wrapped through negative"
         assert pcm.max() == 32767
         assert cap._clipped_frames == 1
@@ -141,7 +141,7 @@ class TestMix:
         cap._clipped_frames = 0
         n = TARGET_RATE // 50
         cap.near.append(np.full(n, 0.5, dtype=np.float32), 0.02, 0.02)
-        pcm = np.frombuffer(cap.mix_window(0.0, 0.02), dtype="<i2")
+        pcm = np.frombuffer(cap.mix_window(0.0, 0.02).pcm, dtype="<i2")
         assert np.allclose(pcm, int(0.5 * 32767), atol=2)
 
 

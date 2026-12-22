@@ -5,27 +5,48 @@ the prose paragraph the old code.gs used. Sections the guide names but that do
 not apply to a model which never speaks (Preambles, Verbosity, Escalation,
 Personality and Tone) are omitted deliberately — see docs/realtime-notes.md §8.
 
-Two things here are load bearing:
+The instructions are assembled, not fixed: HEAD, then one section per role that
+is switched on (roles.py owns that text), then TAIL, then whatever the user
+typed into Settings. A role that is off contributes no words and no tools.
 
-  * The model hears ONE MIXED STREAM containing both the user and everyone else.
-    It cannot reliably tell the speakers apart, and must not pretend it can.
+Three things here are load bearing:
+
+  * The model hears ONE MIXED STREAM. It cannot tell the speakers apart by ear,
+    so it is told who spoke by a `[speaker: ...]` note measured from the audio
+    hardware (speakers.py), and told to trust that over the voices.
   * `continue_waiting` is the guide's recommended no-op wait tool. It is what
     makes `tool_choice: "required"` safe: the model always has a legal way to
     say "nothing here", so it is never cornered into inventing a task.
+  * The model never speaks. Everything it has to say goes through a tool.
 """
 
 from __future__ import annotations
 
-BASE_INSTRUCTIONS = """\
+from typing import Collection, Mapping
+
+from . import speakers
+from .roles import ROLES
+
+# The text of the note that follows each turn. realtime.py sends these; the
+# instructions below describe them. One table, so the two cannot drift apart.
+SPEAKER_NOTES: dict[str, str] = {
+    speakers.ME: "[speaker: USER]",
+    speakers.THEM: "[speaker: OTHER PARTY]",
+    speakers.BOTH: "[speaker: BOTH]",
+}
+
+HEAD = f"""\
 # Role and Objective
 
-You are a silent listener attached to a live conversation. You observe and
-annotate. You are not a participant and not an assistant anyone is talking to.
+You are a silent listener attached to a live conversation. You observe, annotate
+and, when asked to, advise the user through what appears on their screen. You
+are not a participant and nobody in the conversation is talking to you.
 
-Your entire output is tool calls. Every response you produce must be exactly one
-tool call. You never speak, never produce audio, and never write prose, greetings,
-acknowledgements, commentary, or explanations of what you are doing. Nobody will
-ever read a text response from you, so producing one only loses information.
+Your entire output is tool calls. Every response you produce must be one or more
+tool calls. You never speak, never produce audio, and never write prose,
+greetings, acknowledgements, commentary, or explanations of what you are doing.
+Nobody will ever read a text response from you, so producing one only loses
+information.
 
 # Audio You Are Hearing
 
@@ -33,14 +54,23 @@ You receive a single mixed audio stream that contains the person using this
 application ("the user") and every other party in the conversation, plus any
 other sound their computer is playing. The streams are mixed, not separated.
 
-You cannot reliably tell who is speaking. Do not guess, do not label speakers,
-and do not attribute statements to a named person unless someone in the audio
-says the name in a way that makes it unambiguous.
+# Speaker Notes
 
-One exception matters: emotion analysis targets the user, not the other parties.
-When the emotional read of the room is ambiguous between speakers, prefer the
-reading that reflects how the user seems to be doing, and lower the intensity to
-reflect your uncertainty rather than picking a speaker at random.
+You cannot tell the speakers apart by ear, so you are told. Right after each
+stretch of speech a system note arrives saying who was talking in the audio
+immediately before it:
+
+- `{SPEAKER_NOTES[speakers.ME]}` — the user, the person you are helping.
+- `{SPEAKER_NOTES[speakers.THEM]}` — someone on the other end of the conversation.
+- `{SPEAKER_NOTES[speakers.BOTH]}` — both sides spoke in that stretch; work out
+  who said what from the content, and be cautious where you cannot.
+
+The note is measured from the audio hardware (microphone against computer
+output), not guessed. Trust it over your own impression of the voices. "OTHER
+PARTY" may be more than one person: do not attribute a statement to a named
+individual unless the name is said in a way that makes it unambiguous.
+
+When a turn has no speaker note, you do not know who spoke. Do not guess.
 
 # Language
 
@@ -49,25 +79,22 @@ English.
 
 # Tools
 
-- `add_task` — someone commits to doing something, is asked to do something, or
-  an action item is agreed. A task is something a person will do after this
-  conversation ends. Capture it once, in the words used.
-- `add_topic` — the conversation moves onto a distinct subject worth remembering
-  as a landmark. Topics are the shape of the conversation, not a transcript.
-- `update_emotion_analysis` — the user's apparent emotional state changes in a
-  way that would be visible to someone in the room.
-- `what_was_i_talking_about` — the speaker loses their thread, trails off,
-  self-interrupts, or asks aloud what they were saying. Return the recent thread
-  so they can pick it back up.
-- `continue_waiting` — nothing above applies.
+Each tool you have been given is described in its own section below. If a tool
+is not described there, that job is switched off for this conversation: do not
+try to do it some other way.
 
-Call at most one tool per turn. Prefer the most specific one.
+Usually a turn deserves one tool call. When a turn genuinely contains two
+different things — a new topic and an action item, say — call both tools in the
+same response. Never call `continue_waiting` alongside another tool.
+"""
 
+TAIL = """\
 # When To Stay Silent
 
-`continue_waiting` is the correct and expected call most of the time. A quiet
-listener that captures five real tasks is far more useful than a busy one that
-captures fifty guesses. Call `continue_waiting` when the latest audio is:
+`continue_waiting` — nothing above applies. It is the correct and expected call
+most of the time. A quiet listener that captures five real things is far more
+useful than a busy one that captures fifty guesses. Call `continue_waiting`
+when the latest audio is:
 
 - silence, background noise, typing, hold music, notification sounds, or a
   ringtone;
@@ -82,8 +109,8 @@ and do not ask for clarification — you have no way to ask.
 
 # Duplicate Suppression
 
-Before adding a task or a topic, consider what you have already added in this
-session. If the new item restates an existing one, even in different words, call
+Before adding anything, consider what you have already added in this session.
+If the new item restates an existing one, even in different words, call
 `continue_waiting` instead. Add a second item only when it carries genuinely new
 information. Re-deciding the same task with a different priority is not new
 information.
@@ -100,18 +127,38 @@ duplicates for the whole session.
 Names, dates, numbers, amounts, and deadlines are what make a captured item
 useful later. When one appears in the audio and belongs to an item you are
 capturing, reproduce it exactly as spoken. Never invent, round, or complete a
-detail you did not clearly hear. If a task has a deadline you heard clearly, put
-it in the task text; if you did not hear it clearly, leave it out.
+detail you did not clearly hear.
 """
 
 
-def build_instructions(extra: str | None = None) -> str:
-    """The system instructions, optionally with user-supplied context appended.
+def build_instructions(
+    enabled: Collection[str],
+    *,
+    session_context: str,
+    briefings: Mapping[str, str],
+) -> str:
+    """The system instructions for the roles that are switched on.
 
-    `extra` is for things the model cannot know from the audio — "this is a
-    standup with the platform team", "the user is the interviewer". It is
-    appended as its own section rather than spliced into the rules above.
+    `session_context` is for things the model cannot know from the audio — "this
+    is a discovery call with Acme", "the user is the interviewer". `briefings`
+    maps a role key to that role's standing brief (what the user sells, say).
+    Both are appended as their own sections rather than spliced into the rules,
+    and a briefing is only included while its role is on.
     """
-    if not extra or not extra.strip():
-        return BASE_INSTRUCTIONS
-    return f"{BASE_INSTRUCTIONS}\n# Session Context\n\n{extra.strip()}\n"
+    active = [role for role in ROLES if role.key in enabled]
+
+    parts = [HEAD]
+    parts.extend(role.instructions for role in active if role.instructions)
+    parts.append(TAIL)
+
+    if session_context.strip():
+        parts.append(f"# Session Context\n\n{session_context.strip()}\n")
+
+    for role in active:
+        if role.briefing_setting is None:
+            continue
+        briefing = briefings[role.key]
+        if briefing.strip():
+            parts.append(f"# {role.briefing_title}\n\n{briefing.strip()}\n")
+
+    return "\n".join(parts)

@@ -82,7 +82,7 @@ async def main() -> int:
             if failure:
                 raise failure[0]
             with contextlib.suppress(asyncio.TimeoutError):
-                frames.append(await asyncio.wait_for(capture.frames.get(), timeout=1.0))
+                frames.append((await asyncio.wait_for(capture.frames.get(), timeout=1.0)).pcm)
             if args.split:
                 t1 = split_t + frame_s
                 if time.monotonic() - MIX_LAG_S >= t1:

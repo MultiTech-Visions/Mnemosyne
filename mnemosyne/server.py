@@ -20,6 +20,8 @@ from typing import Any, Awaitable, Callable
 
 from aiohttp import WSMsgType, web
 
+from . import debrief as debrief_module
+from . import roles as roles_module
 from . import summary as summary_module
 from .store import KINDS, Store
 
@@ -40,6 +42,7 @@ class UIServer:
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
         on_settings_changed: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_session_reset: Callable[[], Awaitable[None]] | None = None,
         status_provider: Callable[[], dict[str, Any]] | None = None,
     ):
         self.store = store
@@ -48,7 +51,9 @@ class UIServer:
         self.host = host
         self.port = port
         self._on_settings_changed = on_settings_changed
+        self._on_session_reset = on_session_reset
         self._status_provider = status_provider
+        self._debrief_task: asyncio.Task | None = None
 
         self._clients: set[web.WebSocketResponse] = set()
         self._runner: web.AppRunner | None = None
@@ -70,6 +75,8 @@ class UIServer:
         return url
 
     async def stop(self) -> None:
+        if self._debrief_task is not None:
+            self._debrief_task.cancel()
         for ws in list(self._clients):
             await ws.close()
         self._clients.clear()
@@ -100,6 +107,8 @@ class UIServer:
     async def _snapshot(self) -> dict[str, Any]:
         snapshot = await self.store.snapshot()
         snapshot["status"] = self._status_provider() if self._status_provider else {}
+        snapshot["roles"] = roles_module.describe()
+        snapshot["debrief_running"] = self._debrief_running()
         snapshot["smtp_configured"] = summary_module.smtp_configured()
         snapshot["api_key_set"] = bool(os.environ.get("OPENAI_API_KEY"))
         return snapshot
@@ -164,22 +173,84 @@ class UIServer:
             raise ValueError("kinds must be a non-empty list of known list kinds")
         send_email = bool(command.get("send_email"))
 
-        items = await self.store.all_items()
-        sections = summary_module.build_sections(kinds, items)
+        snapshot = await self.store.snapshot(kinds)  # one trip: the lists and the emotion
+        sections = summary_module.build_sections(kinds, snapshot["items"])
         titles = {
             ("task",): "Mnemosyne — Tasks",
             ("topic",): "Mnemosyne — Topics",
             ("thought",): "Mnemosyne — Train of Thought",
+            ("advice",): "Mnemosyne — Sales Notes",
         }
         title = titles.get(tuple(kinds), "Mnemosyne — Session Summary")
-        emotion = await self.store.get_emotion() if len(kinds) > 1 else None
+        emotion = snapshot["emotion"] if len(kinds) > 1 else None
 
-        path = summary_module.write_summary(self.export_dir, sections, title=title, emotion=emotion)
+        body = summary_module.render_html(sections, title=title, emotion=emotion)
+        path = summary_module.write_summary(self.export_dir, body, slug="-".join(kinds))
         result: dict[str, Any] = {"type": "export_ready", "path": str(path), "title": title, "sent_to": None}
         if send_email:
-            body = summary_module.render_html(sections, title=title, emotion=emotion)
             result["sent_to"] = await asyncio.to_thread(summary_module.send_summary, title, body)
         await self.broadcast(result)
+
+    # -- debrief ---------------------------------------------------------
+
+    def _debrief_running(self) -> bool:
+        return self._debrief_task is not None and not self._debrief_task.done()
+
+    async def _cmd_debrief(self, ws, command: dict[str, Any]) -> None:
+        """Start the after-the-call debrief.
+
+        It runs as its own task: the model can take a minute, and this socket
+        should keep answering pings and commands while it does. The outcome is
+        broadcast as debrief_ready or debrief_failed.
+        """
+        if self._debrief_running():
+            raise ValueError("A debrief is already being written.")
+        send_email = bool(command.get("send_email"))
+        self._debrief_task = asyncio.create_task(self._run_debrief(send_email), name="debrief")
+
+    async def _run_debrief(self, send_email: bool) -> None:
+        await self.broadcast({"type": "debrief_started"})
+        try:
+            # One trip to the database: every list, the transcript and settings.
+            snapshot = await self.store.snapshot(KINDS)
+            settings = snapshot["settings"]
+            result = await debrief_module.generate(
+                os.environ.get("OPENAI_API_KEY"),
+                settings["summary_model"],
+                snapshot["items"],
+                session_context=settings["session_context"],
+            )
+            title = f"Debrief — {result['headline']}"
+            sections = summary_module.debrief_sections(result, snapshot["items"])
+            body = summary_module.render_html(sections, title=title, overview=result)
+            path = summary_module.write_summary(self.export_dir, body, slug="debrief")
+            sent_to = None
+            if send_email:
+                sent_to = await asyncio.to_thread(summary_module.send_summary, title, body)
+        except asyncio.CancelledError:
+            raise
+        except debrief_module.DebriefError as exc:
+            log.error("debrief failed: %s", exc)
+            await self.broadcast({"type": "debrief_failed", "message": str(exc)})
+            return
+        except Exception as exc:
+            log.exception("debrief failed unexpectedly")
+            await self.broadcast({"type": "debrief_failed", "message": f"Debrief failed: {exc}"})
+            return
+        await self.broadcast({
+            "type": "debrief_ready",
+            "debrief": result,
+            "title": title,
+            "path": str(path),
+            "sent_to": sent_to,
+        })
+
+    async def _cmd_new_session(self, ws, command: dict[str, Any]) -> None:
+        """Wipe the last conversation and give the model a clean slate."""
+        removed = await self.store.reset_session()
+        if self._on_session_reset is not None:
+            await self._on_session_reset()
+        await self.broadcast({"type": "session_reset", "removed": removed})
 
     async def _cmd_update_settings(self, ws, command: dict[str, Any]) -> None:
         values = command.get("settings")
@@ -232,6 +303,8 @@ class UIServer:
         "remove_item": _cmd_remove_item,
         "clear_list": _cmd_clear_list,
         "export": _cmd_export,
+        "debrief": _cmd_debrief,
+        "new_session": _cmd_new_session,
         "update_settings": _cmd_update_settings,
         "restart_session": _cmd_restart_session,
         "ping": _cmd_ping,

@@ -6,6 +6,7 @@
   --text: #e6e8ec;
   --muted: #8b93a3;
   --accent: #6ea8fe;
+  --advice: #f0b454;
   --high: #ef5f5f;
   --medium: #e0a800;
   --low: #5cb37f;
@@ -37,6 +38,9 @@ button {
 button:hover { background: #252a35; }
 button.danger { color: var(--danger); border-color: #3a2529; }
 button.danger:hover { background: #2a1c20; }
+button.primary { color: #0f1115; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+button.primary:hover { background: #8dbbff; }
+button:disabled { opacity: .55; cursor: progress; }
 
 /* ---- emotion header ---- */
 
@@ -96,6 +100,82 @@ button.danger:hover { background: #2a1c20; }
 .conn[data-state="error"], .conn[data-state="reconnecting"] { color: var(--medium); border-color: #40381f; }
 .conn[data-state="fatal"] { color: var(--danger); border-color: #40262a; }
 
+/* ---- role toggles ---- */
+
+.roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.roles:empty { display: none; }
+.role-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  padding: 4px 11px 4px 9px;
+  border-radius: 20px;
+  color: var(--muted);
+  background: transparent;
+}
+.role-chip::before {
+  content: "";
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: #3a404d;
+}
+.role-chip[aria-pressed="true"] { color: var(--text); border-color: #2f4468; background: #18202e; }
+.role-chip[aria-pressed="true"]::before { background: var(--accent); }
+
+/* ---- sales advisor ---- */
+
+.advice {
+  margin: 14px 20px 0;
+  padding: 12px 16px 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 3px solid #6b5a36;
+  border-radius: var(--radius);
+  animation: rise .22s ease;
+}
+/* Live for a while after a note lands, then it settles. */
+.advice[data-fresh="true"] { border-left-color: var(--advice); box-shadow: 0 0 0 1px #4a3c1e; }
+.advice .panel-head h2 { font-size: 12px; letter-spacing: .06em; text-transform: uppercase;
+                         color: var(--advice); }
+.advice-list { list-style: none; margin: 10px 0 0; padding: 0; }
+.advice-card + .advice-card { border-top: 1px solid #20242d; margin-top: 10px; padding-top: 8px; }
+.advice-head { display: flex; align-items: baseline; gap: 10px; }
+.advice-signal {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: #10131a;
+  background: var(--advice);
+  padding: 2px 7px;
+  border-radius: 3px;
+}
+.advice-label {
+  display: inline-block;
+  min-width: 68px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.advice-heard { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+.advice-say { margin: 6px 0 0; font-size: 17px; line-height: 1.4; }
+.advice-points { margin: 8px 0 0 68px; padding-left: 18px; }
+.advice-points li { font-weight: 600; padding: 1px 0; }
+.advice-points li::marker { color: var(--advice); }
+/* Older notes: one muted line each. */
+.advice-card:not(.current) .advice-signal { background: #3a404d; color: var(--text); }
+.advice-card:not(.current) .advice-say { font-size: 13px; color: var(--muted); margin-top: 3px; }
+
 /* ---- train of thought ---- */
 
 .thoughts {
@@ -148,6 +228,7 @@ button.danger:hover { background: #2a1c20; }
 .item-time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .item-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .item-detail { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.item-meta { color: var(--accent); font-size: 12px; margin-top: 2px; }
 
 .badge {
   font-size: 9px;
@@ -210,6 +291,7 @@ button.danger:hover { background: #2a1c20; }
   border-top: 1px solid var(--line);
   background: var(--panel);
 }
+.footer-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .stats { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 
 /* ---- modals ---- */
@@ -229,6 +311,15 @@ button.danger:hover { background: #2a1c20; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 
 .settings { max-width: 480px; max-height: 85vh; overflow-y: auto; }
+
+.debrief { max-width: 640px; max-height: 85vh; overflow-y: auto; }
+.debrief h3 { font-size: 18px; }
+.debrief h4 { margin: 18px 0 0; font-size: 12px; letter-spacing: .06em;
+              text-transform: uppercase; color: var(--muted); }
+.debrief .debrief-rundown { color: var(--text); margin: 0 0 10px; }
+.debrief-points { margin: 0; padding-left: 20px; }
+.debrief-points li { padding: 1px 0; }
+.debrief .debrief-path { margin: 16px 0 0; font-size: 11px; overflow-wrap: anywhere; }
 .field { display: block; margin-bottom: 16px; }
 .field > span { display: block; font-size: 13px; margin-bottom: 5px; }
 .field small { display: block; color: var(--muted); font-size: 11px; margin-top: 4px; }

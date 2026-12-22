@@ -2,13 +2,21 @@
 
 A model listens to a live conversation, never speaks, and never writes prose. It
 only emits tool calls, which a local page renders into panels: an emotion
-header, a task list, a topic timeline, and a train-of-thought prompt for when you
-lose your place.
+header, a task list, a topic timeline, a train-of-thought prompt for when you
+lose your place, and a **sales advisor** that hands you a line to say when the
+other side gives you an opening. When the call is over, a **debrief** turns the
+whole thing into a rundown and a list of follow-ups with owners, importance and
+deadlines.
 
 Both sides of the conversation are captured on Windows via WASAPI loopback plus
 the microphone, mixed, and streamed to the OpenAI Realtime API over a WebSocket.
-The API key stays in a local `.env`, read by the Python process. It never reaches
-the browser.
+The model is told which side spoke each turn, measured from the two audio
+sources before they are mixed. The API key stays in a local `.env`, read by the
+Python process. It never reaches the browser.
+
+Each thing the listener does is a **role** you can switch on or off from the
+page, per call: full assistance on a sales call, transcript and tasks only when
+you just want a stenographer.
 
 **Windows only. Single user. Not packaged for distribution.** See
 [Scope](#scope) before filing that as a bug.
@@ -74,34 +82,105 @@ The UI opens at <http://127.0.0.1:8420>. Useful flags:
 
 ---
 
+## Roles
+
+The row of toggles under the header. Click one to switch it; it takes effect on
+the next turn, without restarting the session, and the choice is remembered.
+
+| role | what it does | tool |
+| --- | --- | --- |
+| **Transcript** | Keeps a speaker-labelled transcript of the call. Not shown on the page; it is what the debrief reads. | — |
+| **Topics** | Timeline of the subjects the conversation moves through | `add_topic` |
+| **Tasks** | Action items, with who owns them and any deadline that was said | `add_task` |
+| **Emotion** | A read on how *you* are coming across, with one line of advice | `update_emotion_analysis` |
+| **Train of thought** | Puts your point back on screen when you lose your place | `what_was_i_talking_about` |
+| **Sales advisor** | Watches what the *other side* says and hands you the line to use | `suggest_sales_point` |
+
+A role that is off costs nothing: the model is not offered its tool and is not
+given its instructions. With every tool-bearing role off (Transcript only), the
+model is never asked for a response at all — turns are transcribed and that is
+it.
+
+Adding a role is one `Role(...)` entry in `roles.py` plus a `Tool(...)` entry in
+`tools.py` that names it. Settings, the session config, the prompt and the
+toggle row are all built from that list.
+
+## Sales advisor
+
+When the other party says something you can use — a pain point, a goal, a
+buying signal, an objection, a competitor, budget, who decides, a timeline — a
+card appears at the top of the page:
+
+- **They said** — what opened the door, close to their words.
+- **Say** — one or two sentences you could say next.
+- **Bullets** — two to four points of at most six words, for reading at a glance.
+
+The newest note is drawn in full and the two before it stay underneath as one
+line each. **Hide** puts the panel away until the next note arrives.
+
+It only fires on turns the hardware says came from the other side, never on your
+own pitch. It is told to state only facts it finds in the **Sales briefing**
+(Settings), the session context, or the call itself, and to suggest a question
+when it lacks the fact. So fill the briefing in: what you sell, who for,
+pricing, what sets you apart, the objections you hear and how you answer them.
+Without it the advice is generic.
+
 ## What the model does
 
-Five tools, and no other output:
+Six tools, and no other output:
 
 | tool | payload | what happens |
 | --- | --- | --- |
 | `update_emotion_analysis` | `primary_emotion`, `emotion_intensity` (0–1), *`emoji`*, *`advice`* | Emotion header: emoji, name, intensity bar (colour shifts at 40% and 70%), advice line |
-| `add_task` | `task_text`, *`priority`*, *`context`* | Appends to the task list |
+| `add_task` | `task_text`, *`priority`*, *`context`*, *`owner`*, *`deadline`* | Appends to the task list, with "Who" and "Due" when they were said |
 | `add_topic` | `topic_text`, *`details`*, *`importance`* | Appends to the topic timeline; dot colour is importance |
 | `what_was_i_talking_about` | `point`, *`context`* | Shows the train-of-thought panel with the 5 most recent points; auto-hides after 15s |
+| `suggest_sales_point` | `they_said`, `say_this`, `key_points` (2–4), `signal` | A sales advisor card |
 | `continue_waiting` | *`keep_waiting`* | Nothing. Lets the model explicitly decline to act |
 
 *Italic fields are optional.* When the model omits one, `enrich.py` fills it in —
-priority inferred from keywords, emoji and advice from lookup maps. When a
-**required** field is missing the call is rejected and logged; it never lands as
-a half-populated row.
+priority inferred from keywords, emoji and advice from lookup maps. `owner` and
+`deadline` are the exception: there is no honest way to infer who owns a task or
+when it is due, so an unstated one stays empty. When a **required** field is
+missing the call is rejected and logged; it never lands as a half-populated row.
 
 `continue_waiting` is load bearing rather than decorative. The session runs with
 `tool_choice: "required"`, so every response must be a tool call — and this is
 the one that means "nothing here", which is the correct answer most of the time.
 
-Tasks, topics, thoughts, the latest emotion, and settings persist in SQLite
-(`mnemosyne/mnemosyne.db`) across restarts.
+Tasks, topics, thoughts, sales notes, the transcript, the latest emotion, and
+settings persist in SQLite (`mnemosyne/mnemosyne.db`) across restarts.
+
+## After the call
+
+**Debrief this call** (footer) sends the transcript and everything captured to
+a text model in one request and gets back:
+
+- a headline and a two-to-four sentence rundown of what was discussed;
+- the key points: decisions, facts and numbers worth keeping;
+- every follow-up and action item, each with **who** it goes to, **how
+  important** it is, and the **deadline** if one was stated — resolved to a date
+  where it can be, with the spoken wording kept, e.g. `Fri 25 Dec ("by Friday")`.
+  No deadline is ever invented; one that was not said is left blank.
+
+It is shown on the page and written to `exports/` as a self-contained HTML file,
+with the topics, sales notes and the full transcript underneath. If the model
+refuses, is cut short, or returns something that is not the expected shape, you
+get the error and no file — never a partial debrief.
+
+The debrief is much better with the **Transcript** role on. Without it, it only
+has the captured topics, tasks and notes to work from.
+
+**New session** (footer) deletes everything from the last call — lists,
+transcript, emotion — and restarts the listening session so the model forgets
+it too. Settings stay. Do this between calls, or the next debrief will cover
+both.
 
 ## Summaries
 
-Each list has a **Summary** button, and there is a **Combined summary** in the
-footer. All three write a self-contained HTML file to `exports/`.
+Each list has a **Summary** button, and there is a **Raw export** in the
+footer: everything as captured, no AI pass, no network. All of them write a
+self-contained HTML file to `exports/`.
 
 The handoff left the delivery mechanism open; a written file is enough for a
 single-user local tool, and the old build only used email because Apps Script
@@ -125,6 +204,10 @@ Model, turn detection, and the API key, from the gear icon.
   when a speaker is done. Tuned by eagerness instead.
 - **Session context** — anything the model cannot get from the audio: "this is a
   standup with the platform team", "the user is the interviewer".
+- **Sales briefing** — what you sell, kept across calls. Only sent while the
+  Sales advisor role is on.
+- **Debrief model** — the text model that writes the debrief. `gpt-6.2-sol` by
+  default.
 - **API key** — written to `mnemosyne/.env`, not to the database, so there is one
   home for it. Takes effect on the next restart.
 
@@ -141,15 +224,26 @@ version of the conversation than you do.
 The fix is real acoustic echo cancellation, which is a project of its own and is
 deliberately not attempted here. Wear headphones.
 
+Headphones matter twice now. Speaker labels come from which source was carrying
+speech during a turn; on speakers the microphone hears the far end too, so their
+turns read as "both" and the sales advisor loses its footing.
+
 ## Other things worth knowing
 
 - **Loopback captures everything** your computer plays — music, video calls,
   notification sounds. Acceptable: `continue_waiting` exists partly so the model
   can ignore non-conversational audio.
-- **No speaker attribution.** The model receives one mixed stream and cannot
-  reliably tell the parties apart. The prompt says so explicitly. Emotion
-  analysis targets you, the app's user; everything else is speaker-agnostic. No
-  diarization in v1.
+- **Speaker attribution is by channel, not by voice.** The model still receives
+  one mixed stream — the Realtime API takes mono and has no diarization. But the
+  far end and your microphone are separate streams until they are mixed, so
+  `speakers.py` measures which one was carrying speech during each turn and the
+  model is sent a note — `[speaker: USER]`, `[speaker: OTHER PARTY]` or
+  `[speaker: BOTH]` — before it is asked to respond. That is two-way attribution:
+  "you" against "everyone on the other end". Several people on the far end are
+  one "other party"; telling *them* apart would need real diarization.
+- **Turn on Transcript and you pay for transcription** on top of the realtime
+  model. It is cheap next to the audio itself, and it is what the debrief runs
+  on.
 - **Unplugging a device stops the session.** Mnemosyne detects the dead stream,
   stops cleanly and says so in the UI. It will not silently reconnect to whatever
   device Windows promoted to default — that would change what is being recorded
@@ -169,12 +263,15 @@ deliberately not attempted here. Wear headphones.
 mnemosyne/
   main.py        asyncio entrypoint: capture, realtime client, local server
   audio.py       device discovery, loopback + mic capture, resample, mix, PCM16
-  realtime.py    Realtime WebSocket client: session config, audio append, events
+  realtime.py    Realtime WebSocket client: session config, audio append, turns, events
+  roles.py       the role flags: one entry each, with its prompt section
+  speakers.py    who spoke each turn, from per-source levels
   tools.py       tool schemas + dispatch map
-  prompt.py      system instructions, in the prompting guide's sectioned format
+  prompt.py      system instructions, assembled from the roles that are on
   store.py       SQLite persistence, single surface
   server.py      aiohttp: static files + local WS bridge to the UI
   enrich.py      ported fallbacks (priority/importance/cleanup/dedupe/emoji/advice)
+  debrief.py     the after-the-call debrief: one request, one validated answer
   summary.py     one renderer taking a list of sections
   public/        index.html, styles.css, app.js
   docs/          realtime-notes.md — API findings, dated
@@ -182,10 +279,13 @@ scripts/         record_test.py, list_devices.py
 tests/
 ```
 
-Tasks, topics and thoughts are three instances of one pattern — a typed list of
-items with an id, a timestamp and an optional enum severity. There is one table,
-one set of store operations, one `ListPanel` in `app.js` configured three times,
-and one summary renderer taking a list of sections. Adding a fourth list means
+Tasks, topics, thoughts, sales notes and transcript lines are instances of one
+pattern — a typed list of items with an id, a timestamp and an optional enum
+severity, plus a JSON `data` field for whatever that kind needs beyond those (a
+task's owner and deadline, a sales note's bullets, a line's speaker). There is
+one table, one set of store operations, one `ListPanel` in `app.js` configured
+once per list, and one summary renderer taking a list of sections — the
+debrief's follow-ups go through it as one more section. Adding a list means
 configuring the existing code once more, not copying it.
 
 ## Tests
@@ -195,7 +295,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-121 tests, none of which need Windows, an audio device, or an OpenAI key:
+258 tests, none of which need Windows, an audio device, or an OpenAI key:
 
 - **`test_audio.py`** — the resampler (in-band tone preserved, 18 kHz rejected so
   it cannot alias, no drift across odd chunk sizes, continuous across chunk
@@ -204,7 +304,17 @@ python -m pytest
   config has the GA shape, audio output is off at the session level, audio goes
   out as base64 appends, a function call lands in SQLite and is answered, the
   same `call_id` never runs twice, malformed arguments are reported rather than
-  crashed on, and dropped sockets reconnect.
+  crashed on, and dropped sockets reconnect. Also the turn handling: each turn
+  is labelled with its speaker before a response is requested, one response
+  runs at a time, roles change on the live session, and transcripts come back
+  with their speaker.
+- **`test_speakers.py`** — speaker labels from per-source levels: one side, the
+  other, overlap, a noisy microphone, a far end that idles at digital silence.
+- **`test_roles.py`** — a role that is off contributes no tools and no words; a
+  briefing is only sent while its role is on.
+- **`test_debrief.py`** — the request has the strict structured-output shape,
+  the transcript goes in with speakers, and a refusal, a truncated answer or an
+  off-schema answer is an error rather than a partial debrief.
 - **`test_tools.py`** — the no-silent-defaults rule: missing, empty, wrong-typed
   and out-of-enum fields are all rejected rather than defaulted.
 - **`test_store.py`**, **`test_enrich.py`**, **`test_server.py`**,
@@ -214,10 +324,15 @@ python -m pytest
 The audio *capture* path is Windows-only and is verified by ear with
 `scripts/record_test.py`; everything downstream of the mix is covered above.
 
+What the tests cannot tell you is how *good* the sales advice is, or how well
+the speaker gate's thresholds suit your microphone. Those need a real call. Run
+with `-v` to see each turn's measured speaker in the log.
+
 ## Scope
 
 Deliberately not built: macOS and Linux support, packaging and installers,
-acoustic echo cancellation, speaker diarization, multi-user, auth, cloud sync.
+acoustic echo cancellation, speaker diarization beyond you-versus-them,
+multi-user, auth, cloud sync.
 
 `mnemosyne/docs/realtime-notes.md` records what was verified against the Realtime
 API and when. Re-check it before assuming any of it still holds.
